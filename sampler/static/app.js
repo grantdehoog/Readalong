@@ -2,318 +2,550 @@
 
 // ---- State -------------------------------------------------------------
 const state = {
-  models: [],
-  presets: [],
-  docId: null,
-  modelId: null,
-  voices: new Map(), // model id -> { list:[{value,on}] }
-  preset: "audiobook",
-  speed: 0,
+  voicelab: null,      // { available, reason, design_models, base_voice, sample_text }
+  voices: [],          // saved library voices
+  selected: null,      // currently selected voice for narration { id, name, ... }
 };
 
-const DEFAULT_TEXT =
-  "Call me Ishmael. Some years ago—never mind how long precisely—having little or no money in my purse, " +
-  "and nothing particular to interest me on shore, I thought I would sail about a little and see the watery part of the world. " +
-  "It is a way I have of driving off the spleen and regulating the circulation.";
+// Cumulative "Take" counter — climbs across every Generate click this session.
+let takeCounter = 0;
 
 const $ = (id) => document.getElementById(id);
 
 // ---- Init --------------------------------------------------------------
 async function init() {
-  $("excerpt").value = DEFAULT_TEXT;
-  updateExcerptCount();
-
+  let cfg;
   try {
-    const cfg = await (await fetch("/api/config")).json();
-    state.models = cfg.models;
-    state.presets = cfg.presets;
+    cfg = await (await fetch("/api/config")).json();
   } catch (e) {
-    $("actionNote").textContent = "Could not reach the server — is it running?";
+    $("designNote").textContent = "Could not reach the server — is it running?";
+    $("designNote").style.color = "var(--danger)";
     return;
   }
+  state.voicelab = cfg.voicelab || null;
 
-  renderModels();
-  renderPresets();
+  initCreate();
+  wireNarrate();
+  $("refreshVoices").addEventListener("click", loadVoices);
 
-  // Default to the first available *real* model (so users hear speech, not the debug
-  // tone) — fall back to debug only if no real backend is ready.
-  const firstReal =
-    state.models.find((m) => m.available && m.id !== "debug") ||
-    state.models.find((m) => m.available) ||
-    state.models[0];
-  if (firstReal) selectModel(firstReal.id);
-
-  wireSpeed();
-  wireSource();
-  wireCustomVoice();
-  $("renderBtn").addEventListener("click", renderSamples);
-  $("clearBtn").addEventListener("click", () => {
-    $("resultGrid").innerHTML = "";
-    $("resultsPanel").hidden = true;
-  });
-  $("excerpt").addEventListener("input", updateExcerptCount);
+  await loadVoices();
 }
 
-// ---- Models ------------------------------------------------------------
-function renderModels() {
-  const grid = $("modelGrid");
-  grid.innerHTML = "";
-  for (const m of state.models) {
-    const card = document.createElement("button");
-    card.type = "button";
-    card.className = "model-card" + (m.available ? "" : " disabled");
-    card.dataset.id = m.id;
-    card.innerHTML = `
-      <div class="mc-top">
-        <span class="mc-name">${esc(m.name)}</span>
-        <span class="mc-badge ${m.available ? "ok" : "off"}">${m.available ? "Ready" : "Unavailable"}</span>
-      </div>
-      <div class="mc-blurb">${esc(m.blurb)}</div>
-      ${m.available ? "" : `<div class="mc-reason">${esc(m.reason)}</div>`}`;
-    if (m.available) card.addEventListener("click", () => selectModel(m.id));
-    grid.appendChild(card);
-  }
-}
-
-function selectModel(id) {
-  state.modelId = id;
-  document.querySelectorAll(".model-card").forEach((c) => {
-    c.classList.toggle("selected", c.dataset.id === id);
-  });
-  const model = state.models.find((m) => m.id === id);
-  // Lazily seed this model's voice list from defaults (first two pre-selected).
-  if (!state.voices.has(id)) {
-    state.voices.set(id, {
-      list: model.voices.map((v, i) => ({ value: v, on: i < 2 })),
-    });
-  }
-  const hints = {
-    named: "— short voice ids",
-    description: "— describe the narrator in words",
-    label: "— debug tones, audio is synthetic",
-  };
-  $("voiceKindHint").textContent = hints[model.voice_kind] || "";
-  renderVoices();
-}
-
-// ---- Voices ------------------------------------------------------------
-function renderVoices() {
-  const wrap = $("voiceChips");
-  wrap.innerHTML = "";
-  const entry = state.voices.get(state.modelId);
-  entry.list.forEach((v, idx) => {
-    const chip = document.createElement("div");
-    chip.className = "chip" + (v.on ? " on" : "");
-    chip.tabIndex = 0;
-    chip.innerHTML = `<span class="tick">✓</span><span class="label">${esc(v.value)}</span><span class="rm" title="remove">✕</span>`;
-    chip.querySelector(".label").addEventListener("click", () => toggleVoice(idx));
-    chip.querySelector(".tick").addEventListener("click", () => toggleVoice(idx));
-    chip.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleVoice(idx); }
-    });
-    chip.querySelector(".rm").addEventListener("click", (e) => { e.stopPropagation(); removeVoice(idx); });
-    wrap.appendChild(chip);
-  });
-}
-
-function toggleVoice(idx) {
-  const entry = state.voices.get(state.modelId);
-  entry.list[idx].on = !entry.list[idx].on;
-  renderVoices();
-}
-function removeVoice(idx) {
-  const entry = state.voices.get(state.modelId);
-  entry.list.splice(idx, 1);
-  renderVoices();
-}
-function wireCustomVoice() {
-  $("customVoiceForm").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const input = $("customVoice");
-    const val = input.value.trim();
-    if (!val) return;
-    state.voices.get(state.modelId).list.push({ value: val, on: true });
-    input.value = "";
-    renderVoices();
-  });
-}
-
-// ---- Presets / speed ---------------------------------------------------
-function renderPresets() {
-  const seg = $("presetSeg");
-  seg.innerHTML = "";
-  for (const p of state.presets) {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.dataset.preset = p.id;
-    b.innerHTML = `${esc(p.name)}<span class="sub">${esc(p.blurb)}</span>`;
-    b.classList.toggle("on", p.id === state.preset);
-    b.addEventListener("click", () => {
-      state.preset = p.id;
-      seg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x.dataset.preset === p.id));
-    });
-    seg.appendChild(b);
-  }
-}
-function wireSpeed() {
-  const seg = $("speedSeg");
-  seg.querySelectorAll("button").forEach((b) => {
-    b.classList.toggle("on", parseFloat(b.dataset.speed) === state.speed);
-    b.addEventListener("click", () => {
-      state.speed = parseFloat(b.dataset.speed);
-      seg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
-    });
-  });
-}
-
-// ---- Source / upload ---------------------------------------------------
-function wireSource() {
-  const dz = $("dropzone");
-  const input = $("fileInput");
-  input.addEventListener("change", () => { if (input.files[0]) upload(input.files[0]); });
-  ["dragenter", "dragover"].forEach((ev) =>
-    dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add("drag"); }));
-  ["dragleave", "drop"].forEach((ev) =>
-    dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("drag"); }));
-  dz.addEventListener("drop", (e) => {
-    const f = e.dataTransfer.files[0];
-    if (f) upload(f);
-  });
-  $("refreshExcerpt").addEventListener("click", refreshExcerpt);
-  $("maxChars").addEventListener("input", () => { $("maxCharsVal").textContent = $("maxChars").value; });
-}
-
-async function upload(file) {
-  $("dzText").innerHTML = `<strong>Uploading…</strong><span>${esc(file.name)}</span>`;
+// ---- § 1 — Your voices -------------------------------------------------
+async function loadVoices() {
+  const grid = $("voiceGrid");
   try {
-    const res = await fetch("/api/upload?name=" + encodeURIComponent(file.name), {
+    const data = await (await fetch("/api/voices")).json();
+    state.voices = data.voices || [];
+  } catch (e) {
+    state.voices = [];
+  }
+  grid.innerHTML = "";
+  $("voicesEmpty").hidden = state.voices.length > 0;
+
+  for (const v of state.voices) grid.appendChild(voiceCard(v));
+
+  // If the selected voice was deleted, clear the narrate selection.
+  if (state.selected && !state.voices.some((v) => v.id === state.selected.id)) {
+    state.selected = null;
+    syncNarrateSelection();
+  }
+}
+
+function voiceCard(v) {
+  const card = document.createElement("div");
+  card.className = "voice-card" + (state.selected && state.selected.id === v.id ? " selected" : "");
+  card.dataset.id = v.id;
+
+  const badge = v.source === "uploaded"
+    ? `<span class="vc-badge upload">🎤 Uploaded</span>`
+    : `<span class="vc-badge designed">🎛 Designed</span>`;
+
+  const provenance = v.source === "designed"
+    ? `<div class="vc-model">${esc(v.model || "")}</div>
+       ${v.prompt ? `<div class="vc-prompt">${esc(v.prompt)}</div>` : ""}`
+    : (v.ref_text ? `<div class="vc-prompt">“${esc(v.ref_text)}”</div>` : "");
+
+  card.innerHTML = `
+    <div class="vc-head">
+      <span class="vc-name">${esc(v.name)}</span>
+      ${badge}
+    </div>
+    ${provenance}
+    <audio controls preload="metadata" src="${esc(v.clip_url)}"></audio>
+    <div class="vc-actions">
+      <button class="primary-btn sm" type="button" data-act="use">Use to narrate</button>
+      <button class="ghost-btn" type="button" data-act="rename">Rename</button>
+      <button class="ghost-btn" type="button" data-act="delete">Delete</button>
+    </div>`;
+
+  card.querySelector('[data-act="use"]').addEventListener("click", () => selectVoice(v));
+  card.querySelector('[data-act="rename"]').addEventListener("click", () => renameVoice(v));
+  card.querySelector('[data-act="delete"]').addEventListener("click", () => deleteVoice(v));
+  return card;
+}
+
+function selectVoice(v) {
+  state.selected = v;
+  syncNarrateSelection();
+  document.querySelectorAll("#voiceGrid .voice-card").forEach((el) =>
+    el.classList.toggle("selected", el.dataset.id === v.id));
+  $("narratePanel").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function renameVoice(v) {
+  const name = (prompt("Rename voice", v.name) || "").trim();
+  if (!name || name === v.name) return;
+  try {
+    const res = await fetch("/api/voices/rename", {
       method: "POST",
-      body: file,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: v.id, name }),
     });
     const data = await res.json();
-    if (data.error) throw new Error(data.error);
-    state.docId = data.doc_id;
-    $("dzText").innerHTML = `<strong>${esc(data.name)}</strong><span>Replace it anytime</span>`;
-    $("docRow").hidden = false;
-    $("docName").textContent = data.name;
-    $("docStat").textContent = data.pages
-      ? `${data.pages} pages · ${data.full_chars.toLocaleString()} chars in range`
-      : `${data.full_chars.toLocaleString()} chars`;
-    if (data.pages) $("pageEnd").value = Math.min(data.pages, 6);
-    $("excerpt").value = data.excerpt;
-    updateExcerptCount();
+    if (!data.ok) throw new Error(data.error || "rename failed");
+    await loadVoices();
   } catch (e) {
-    $("dzText").innerHTML = `<strong>Upload failed</strong><span>${esc(e.message)}</span>`;
+    alert("Could not rename: " + e.message);
   }
 }
 
-async function refreshExcerpt() {
-  if (!state.docId) return;
-  const q = new URLSearchParams({
-    doc_id: state.docId,
-    page_start: $("pageStart").value || "0",
-    page_end: $("pageEnd").value || "0",
-    max_chars: $("maxChars").value || "700",
-  });
-  const btn = $("refreshExcerpt");
-  btn.textContent = "Extracting…";
+async function deleteVoice(v) {
+  if (!confirm(`Delete “${v.name}”? This can't be undone.`)) return;
   try {
-    const data = await (await fetch("/api/excerpt?" + q)).json();
-    if (data.error) throw new Error(data.error);
-    $("excerpt").value = data.excerpt;
-    $("docStat").textContent = $("docStat").textContent.replace(/[\d,]+ chars.*/, "") +
-      `${data.full_chars.toLocaleString()} chars in range`;
-    updateExcerptCount();
+    const res = await fetch("/api/voices/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: v.id }),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "delete failed");
+    await loadVoices();
   } catch (e) {
-    alert("Could not extract: " + e.message);
-  } finally {
-    btn.textContent = "Refresh excerpt";
+    alert("Could not delete: " + e.message);
   }
 }
 
-function updateExcerptCount() {
-  $("excerptCount").textContent = $("excerpt").value.length.toLocaleString();
+// ---- § 2 — Create a voice ----------------------------------------------
+function initCreate() {
+  const vl = state.voicelab;
+
+  // Segmented Design / Upload toggle.
+  const seg = $("createSeg");
+  seg.querySelectorAll("button").forEach((b) => {
+    b.addEventListener("click", () => {
+      seg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      const mode = b.dataset.mode;
+      $("designMode").hidden = mode !== "design";
+      $("uploadMode").hidden = mode !== "upload";
+    });
+  });
+
+  // Design mode setup.
+  if (!vl || !vl.available) {
+    const msg = $("designUnavailable");
+    msg.hidden = false;
+    msg.textContent = (vl && vl.reason) || "Voice design is unavailable.";
+    $("designFields").hidden = true;
+  } else {
+    const sel = $("designModel");
+    sel.innerHTML = "";
+    for (const m of vl.design_models || []) {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.blurb ? `${m.name} — ${m.blurb}` : m.name;
+      sel.appendChild(opt);
+    }
+    $("designPrompt").value = vl.base_voice || "";
+    $("designText").value = vl.sample_text || "";
+    $("designMode").addEventListener("submit", generateCandidates);
+
+    // Variation slider — keep the readout in sync.
+    const temp = $("designTemp");
+    const tempOut = $("designTempOut");
+    const syncTemp = () => { tempOut.textContent = Number(temp.value).toFixed(2); };
+    temp.addEventListener("input", syncTemp);
+    syncTemp();
+
+    // Description chips — append the attribute to the prompt on tap.
+    $("promptChips").querySelectorAll(".chip").forEach((chip) => {
+      chip.addEventListener("click", () => appendPromptWord(chip.dataset.word));
+    });
+  }
+
+  // Upload mode setup (works even when design models are unavailable).
+  $("uploadMode").addEventListener("submit", uploadVoice);
+  initRecord();
 }
 
-// ---- Render ------------------------------------------------------------
-async function renderSamples() {
-  const model = state.models.find((m) => m.id === state.modelId);
-  const text = $("excerpt").value.trim();
-  const entry = state.voices.get(state.modelId);
-  const chosen = entry.list.filter((v) => v.on).map((v) => v.value);
+// Append an attribute word to the description, comma-separated, no dupes.
+function appendPromptWord(word) {
+  const ta = $("designPrompt");
+  const cur = ta.value.trim();
+  const parts = cur ? cur.split(",").map((p) => p.trim()).filter(Boolean) : [];
+  if (parts.some((p) => p.toLowerCase() === word.toLowerCase())) { ta.focus(); return; }
+  ta.value = cur ? `${cur.replace(/[,\s]+$/, "")}, ${word}` : word;
+  ta.focus();
+}
 
-  if (!model) return;
-  if (!text) { flashNote("Add some source text first."); return; }
-  if (!chosen.length) { flashNote("Select at least one voice."); return; }
+async function generateCandidates(e) {
+  e.preventDefault();
+  const model = $("designModel").value;
+  const prompt = $("designPrompt").value.trim();
+  const text = $("designText").value.trim();
+  const n = Math.max(1, Math.min(6, parseInt($("designN").value, 10) || 3));
+  const temperature = Number($("designTemp").value);
+  if (!text) { flashNote("designNote", "Add some sample text first.", "warn"); return; }
 
-  $("resultsPanel").hidden = false;
-  const grid = $("resultGrid");
-  const btn = $("renderBtn");
+  const btn = $("designGenBtn");
   btn.disabled = true;
-  btn.textContent = "Rendering…";
+  btn.textContent = "Generating…";
+  const note = $("designNote");
+  note.style.color = "";
+  note.textContent = `Generating ${n} voice${n > 1 ? "s" : ""}… this can take up to a minute.`;
 
-  // Render sequentially so heavy local models don't run in parallel.
-  for (const voice of chosen) {
-    const card = makeCard(model, voice);
-    grid.prepend(card.el);
+  try {
+    const res = await fetch("/api/voices/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, prompt, text, n, temperature }),
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "generation failed");
+    const grid = $("candidateGrid");
+    // Climb the cumulative counter so labels never restart at "Take 1", and
+    // prepend each card so the highest-numbered take in the batch sits on top.
+    for (const c of data.candidates || []) grid.prepend(candidateCard(c, ++takeCounter));
+    note.textContent = `Generated ${(data.candidates || []).length} candidate(s) — name and save the ones you like.`;
+  } catch (err) {
+    note.textContent = "⚠ " + err.message;
+    note.style.color = "var(--danger)";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Generate candidates";
+  }
+}
+
+function candidateCard(c, takeNo) {
+  const el = document.createElement("div");
+  el.className = "result-card";
+  // Override the server's per-batch label with a session-cumulative take number.
+  const label = takeNo ? `Take ${takeNo}` : (c.label || "Candidate");
+  el.innerHTML = `
+    <div class="rc-head"><span class="rc-model">${esc(label)}</span></div>
+    <audio controls preload="metadata" src="${esc(c.url)}"></audio>
+    <div class="cand-save">
+      <input type="text" class="cand-name" placeholder="Name this voice…" autocomplete="off" />
+      <button class="ghost-btn" type="button">Save voice</button>
+    </div>
+    <div class="rc-err" hidden></div>`;
+
+  const nameInput = el.querySelector(".cand-name");
+  const saveBtn = el.querySelector("button");
+  const errEl = el.querySelector(".rc-err");
+
+  saveBtn.addEventListener("click", async () => {
+    const name = nameInput.value.trim();
+    errEl.hidden = true;
+    if (!name) { errEl.hidden = false; errEl.textContent = "⚠ Give the voice a name first."; return; }
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Saving…";
     try {
-      const res = await fetch("/api/sample", {
+      const res = await fetch("/api/voices/save", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: model.id, voice, text, preset: state.preset, speed: state.speed,
+          name,
+          candidate_id: c.candidate_id,
+          model: c.model,
+          prompt: c.prompt,
+          ref_text: c.ref_text,
         }),
       });
       const data = await res.json();
-      card.fill(data);
-    } catch (e) {
-      card.fill({ ok: false, error: e.message });
+      if (!data.ok) throw new Error(data.error || "save failed");
+      // Mark this candidate as saved and refresh the library.
+      el.classList.add("saved");
+      el.querySelector(".cand-save").innerHTML = `<span class="cand-done">✓ Saved to Your voices</span>`;
+      await loadVoices();
+    } catch (err) {
+      errEl.hidden = false;
+      errEl.textContent = "⚠ " + err.message;
+      saveBtn.disabled = false;
+      saveBtn.textContent = "Save voice";
     }
-  }
+  });
 
-  btn.disabled = false;
-  btn.textContent = "Render samples";
+  return el;
 }
 
-function makeCard(model, voice) {
+async function uploadVoice(e) {
+  e.preventDefault();
+  const name = $("uploadName").value.trim();
+  const refText = $("uploadRefText").value.trim();
+
+  // The clip is either a recorded WAV blob or a chosen file, depending on source.
+  let blob, filename;
+  if (rec.source === "record") {
+    if (!rec.wav) { flashNote("uploadNote", "Record a clip first.", "warn"); return; }
+    blob = rec.wav;
+    filename = "mic-recording.wav";
+  } else {
+    const file = $("uploadFile").files[0];
+    if (!file) { flashNote("uploadNote", "Choose an audio file first.", "warn"); return; }
+    blob = file;
+    filename = file.name;
+  }
+  if (!name) { flashNote("uploadNote", "Give the voice a name.", "warn"); return; }
+  if (!refText) { flashNote("uploadNote", "A transcript is required so we can clone the voice.", "warn"); return; }
+
+  const btn = $("uploadBtn");
+  btn.disabled = true;
+  btn.textContent = "Uploading…";
+  const note = $("uploadNote");
+  note.style.color = "";
+  note.textContent = "Uploading…";
+
+  try {
+    const q = new URLSearchParams({ name, ref_text: refText, filename });
+    const res = await fetch("/api/voices/upload?" + q.toString(), {
+      method: "POST",
+      body: blob,
+    });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || "upload failed");
+    note.textContent = `Saved “${data.voice.name}” to Your voices.`;
+    $("uploadFile").value = "";
+    $("uploadName").value = "";
+    $("uploadRefText").value = "";
+    resetRecording();
+    await loadVoices();
+  } catch (err) {
+    note.textContent = "⚠ " + err.message;
+    note.style.color = "var(--danger)";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Save voice";
+  }
+}
+
+// ---- Microphone recording (Upload › Record) ----------------------------
+// Capture PCM via the Web Audio API and encode a 16-bit WAV at the
+// AudioContext's NATIVE sample rate; the server's cloner resamples.
+const rec = {
+  source: "record",   // "record" | "file"
+  wav: null,          // last recorded WAV Blob
+  url: null,          // object URL for the preview <audio>
+  stream: null, ctx: null, proc: null, src: null, chunks: null,
+  timer: null, startedAt: 0,
+};
+
+function initRecord() {
+  // Source toggle: Record vs. Choose a file.
+  const seg = $("uploadSourceSeg");
+  seg.querySelectorAll("button").forEach((b) => {
+    b.addEventListener("click", () => {
+      seg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      rec.source = b.dataset.source;
+      $("recordSource").hidden = rec.source !== "record";
+      $("fileSource").hidden = rec.source !== "file";
+    });
+  });
+
+  $("recordBtn").addEventListener("click", beginRecording);
+  $("stopBtn").addEventListener("click", endRecording);
+  $("reRecordBtn").addEventListener("click", () => { resetRecording(); beginRecording(); });
+}
+
+async function beginRecording() {
+  const status = $("recordStatus");
+  status.style.color = "";
+  try {
+    rec.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    const denied = err && (err.name === "NotAllowedError" || err.name === "SecurityError");
+    status.textContent = denied
+      ? "⚠ Microphone access was blocked. Allow mic access in your browser, then try again — or use “Choose a file”."
+      : "⚠ Couldn't start recording: " + (err && err.message ? err.message : "no microphone found");
+    status.style.color = "var(--danger)";
+    return;
+  }
+
+  rec.ctx = new AudioContext();
+  rec.src = rec.ctx.createMediaStreamSource(rec.stream);
+  rec.proc = rec.ctx.createScriptProcessor(4096, 1, 1);
+  rec.chunks = [];
+  rec.proc.onaudioprocess = (e) => rec.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  rec.src.connect(rec.proc);
+  rec.proc.connect(rec.ctx.destination);
+
+  // UI: hide Record, show Stop + a live elapsed timer.
+  $("recordBtn").hidden = true;
+  $("stopBtn").hidden = false;
+  $("recordPreview").hidden = true;
+  $("recordBox").classList.add("recording");
+  rec.startedAt = Date.now();
+  const tick = () => {
+    const s = (Date.now() - rec.startedAt) / 1000;
+    status.textContent = `● Recording… ${s.toFixed(1)}s  (aim for 5–15s)`;
+  };
+  tick();
+  rec.timer = setInterval(tick, 100);
+}
+
+function endRecording() {
+  if (rec.timer) { clearInterval(rec.timer); rec.timer = null; }
+
+  // Stop the graph and the mic, then flatten the captured PCM into one buffer.
+  if (rec.proc) rec.proc.disconnect();
+  if (rec.src) rec.src.disconnect();
+  if (rec.stream) rec.stream.getTracks().forEach((t) => t.stop());
+
+  const sr = rec.ctx ? rec.ctx.sampleRate : 44100;
+  const len = rec.chunks.reduce((a, c) => a + c.length, 0);
+  const pcm = new Float32Array(len);
+  let o = 0;
+  for (const c of rec.chunks) { pcm.set(c, o); o += c.length; }
+  if (rec.ctx) rec.ctx.close();
+  rec.ctx = rec.proc = rec.src = rec.stream = null;
+
+  rec.wav = encodeWav(pcm, sr);
+  if (rec.url) URL.revokeObjectURL(rec.url);
+  rec.url = URL.createObjectURL(rec.wav);
+
+  // UI: show the preview + Re-record, reset the Record button.
+  $("recordAudio").src = rec.url;
+  $("recordPreview").hidden = false;
+  $("recordBtn").hidden = false;
+  $("recordBtn").textContent = "● Record again";
+  $("stopBtn").hidden = true;
+  $("recordBox").classList.remove("recording");
+  const status = $("recordStatus");
+  status.style.color = "";
+  status.textContent = `Recorded ${(len / sr).toFixed(1)}s — keep it, or re-record.`;
+}
+
+function resetRecording() {
+  if (rec.timer) { clearInterval(rec.timer); rec.timer = null; }
+  if (rec.url) { URL.revokeObjectURL(rec.url); rec.url = null; }
+  rec.wav = null;
+  rec.chunks = null;
+  $("recordAudio").removeAttribute("src");
+  $("recordPreview").hidden = true;
+  $("recordBtn").hidden = false;
+  $("recordBtn").textContent = "● Record";
+  $("stopBtn").hidden = true;
+  $("recordBox").classList.remove("recording");
+  const status = $("recordStatus");
+  status.style.color = "";
+  status.textContent = "Aim for a clear 5–15s clip in a quiet room.";
+}
+
+function encodeWav(samples, sr) {
+  const buf = new ArrayBuffer(44 + samples.length * 2), v = new DataView(buf);
+  const w = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); w(8, "WAVE"); w(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, "data"); v.setUint32(40, samples.length * 2, true);
+  let off = 44; for (let i = 0; i < samples.length; i++) { let s = Math.max(-1, Math.min(1, samples[i])); v.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true); off += 2; }
+  return new Blob([v], { type: "audio/wav" });
+}
+
+// ---- § 3 — Narrate -----------------------------------------------------
+function wireNarrate() {
+  const vl = state.voicelab;
+  if (vl && vl.sample_text) $("narrateText").value = vl.sample_text;
+  $("narrateBtn").addEventListener("click", narrate);
+
+  // Narration needs the inference models; disable when unavailable.
+  if (!vl || !vl.available) {
+    $("narrateBtn").disabled = true;
+    $("narrateNote").textContent = (vl && vl.reason) || "Narration is unavailable — the voice models aren't loaded.";
+  }
+  syncNarrateSelection();
+}
+
+function syncNarrateSelection() {
+  const vl = state.voicelab;
+  const sel = state.selected;
+  const labelEl = $("narrateSelected");
+  const btn = $("narrateBtn");
+  const note = $("narrateNote");
+
+  if (sel) {
+    labelEl.innerHTML = `Narrating in <strong>${esc(sel.name)}</strong>`;
+    labelEl.classList.add("active");
+  } else {
+    labelEl.innerHTML = `No voice selected — pick one from <strong>Your voices</strong> above.`;
+    labelEl.classList.remove("active");
+  }
+
+  // Button enabled only when a voice is picked AND the models are available.
+  if (!vl || !vl.available) {
+    btn.disabled = true;
+    return;
+  }
+  btn.disabled = !sel;
+  note.textContent = sel ? `Take added below each time you narrate.` : "Select a voice above first.";
+}
+
+async function narrate() {
+  const sel = state.selected;
+  if (!sel) { flashNote("narrateNote", "Select a voice above first.", "warn"); return; }
+  const text = $("narrateText").value.trim();
+  if (!text) { flashNote("narrateNote", "Add some text to narrate.", "warn"); return; }
+
+  const btn = $("narrateBtn");
+  btn.disabled = true;
+  btn.textContent = "Narrating…";
+
+  const card = makeTakeCard(sel.name);
+  $("narrateTakes").prepend(card.el);
+  try {
+    const res = await fetch("/api/narrate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ voice_id: sel.id, text }),
+    });
+    const data = await res.json();
+    card.fill(data);
+  } catch (err) {
+    card.fill({ error: err.message });
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Narrate in this voice";
+  }
+}
+
+function makeTakeCard(voiceName) {
   const el = document.createElement("div");
   el.className = "result-card";
-  const speedLabel = state.speed ? state.speed + "×" : "preset speed";
   el.innerHTML = `
-    <div class="rc-head">
-      <span class="rc-model">${esc(model.name)}</span>
-      <div class="rc-tags"><span class="tag">${esc(state.preset)}</span><span class="tag">${esc(speedLabel)}</span></div>
-    </div>
-    <div class="rc-voice">${esc(voice)}</div>
-    <div class="rc-body"><div class="rc-pending"><span class="spinner"></span> rendering…</div></div>`;
+    <div class="rc-head"><span class="rc-model">${esc(voiceName)}</span></div>
+    <div class="rc-body"><div class="rc-pending"><span class="spinner"></span> narrating…</div></div>`;
 
   function fill(data) {
     const body = el.querySelector(".rc-body");
-    if (!data.ok) {
-      body.innerHTML = `<div class="rc-err">⚠ ${esc(data.error || "render failed")}</div>`;
+    if (!data || !data.ok) {
+      body.innerHTML = `<div class="rc-err">⚠ ${esc((data && data.error) || "narration failed")}</div>`;
       return;
     }
-    const dur = data.duration != null ? `${data.duration.toFixed(1)}s` : "";
-    const silent = data.silent_ratio != null ? `${Math.round(data.silent_ratio * 100)}% silent` : "";
-    const warns = (data.warnings || []).map((w) => `<div class="rc-warn">⚠ ${esc(w)}</div>`).join("");
-    body.innerHTML = `
-      <audio controls preload="metadata" src="${esc(data.audio_url)}"></audio>
-      <div class="rc-meta"><span>${dur}</span><span>${silent}</span></div>
-      ${warns}`;
+    body.innerHTML = `<audio controls preload="metadata" src="${esc(data.url)}"></audio>`;
   }
-
   return { el, fill };
 }
 
-function flashNote(msg) {
-  const note = $("actionNote");
+// ---- utils -------------------------------------------------------------
+function flashNote(id, msg, kind) {
+  const note = $(id);
   const prev = note.textContent;
+  const prevColor = note.style.color;
   note.textContent = msg;
-  note.style.color = "var(--warn)";
-  setTimeout(() => { note.textContent = prev; note.style.color = ""; }, 2600);
+  note.style.color = kind === "danger" ? "var(--danger)" : "var(--warn)";
+  setTimeout(() => { note.textContent = prev; note.style.color = prevColor; }, 2600);
 }
 
-// ---- utils -------------------------------------------------------------
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));

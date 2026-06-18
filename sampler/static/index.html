@@ -14,111 +14,157 @@
         <div class="brand-mark">R</div>
         <div>
           <div class="brand-title">Voice Lab</div>
-          <div class="brand-subtitle">Readalong sampler</div>
+          <div class="brand-subtitle">Design, save &amp; narrate voices</div>
         </div>
       </div>
-      <div class="top-meta" id="topMeta">Sample voices &amp; models on your own text</div>
+      <div class="top-meta" id="topMeta">Get a voice → use a voice</div>
     </header>
 
     <main class="page">
-      <!-- STEP 1 — SOURCE -->
+      <!-- § 1 — YOUR VOICES (the saved library) -->
       <section class="panel">
         <div class="panel-head">
           <span class="step">1</span>
           <div>
-            <h2>Source text</h2>
-            <p>Drop a PDF or text file. We extract a short excerpt to narrate.</p>
+            <h2>Your voices</h2>
+            <p>Your saved voice library. Pick one to narrate, rename it, or remove it.</p>
           </div>
+          <button class="ghost-btn clear-btn" id="refreshVoices" type="button">Refresh</button>
         </div>
-
-        <label class="dropzone" id="dropzone" for="fileInput">
-          <input id="fileInput" type="file" accept=".pdf,.txt,.md,application/pdf" hidden />
-          <div class="dz-inner">
-            <div class="dz-icon">＋</div>
-            <div class="dz-text" id="dzText">
-              <strong>Upload a book</strong>
-              <span>PDF, .txt or .md — or just edit the sample text below</span>
-            </div>
-          </div>
-        </label>
-
-        <div class="doc-row" id="docRow" hidden>
-          <div class="doc-chip">
-            <span class="doc-name" id="docName">—</span>
-            <span class="doc-stat" id="docStat"></span>
-          </div>
-          <div class="range-controls">
-            <label>Pages
-              <input type="number" id="pageStart" min="1" value="1" />–<input type="number" id="pageEnd" min="1" value="6" />
-            </label>
-            <label>Length
-              <input type="range" id="maxChars" min="200" max="2000" step="100" value="700" />
-              <span id="maxCharsVal" class="mono">700</span>
-            </label>
-            <button class="ghost-btn" id="refreshExcerpt" type="button">Refresh excerpt</button>
-          </div>
-        </div>
-
-        <textarea id="excerpt" class="excerpt" spellcheck="false" rows="5"></textarea>
-        <div class="hint"><span id="excerptCount">0</span> characters · this exact text is sent to the model</div>
+        <div class="voice-grid" id="voiceGrid"></div>
+        <div class="empty-state" id="voicesEmpty" hidden>No voices yet — create one below.</div>
       </section>
 
-      <!-- STEP 2 — VOICE & MODEL -->
+      <!-- § 2 — CREATE A VOICE -->
       <section class="panel">
         <div class="panel-head">
           <span class="step">2</span>
           <div>
-            <h2>Model &amp; voice</h2>
-            <p>Pick a model, then choose voices to compare. Add your own descriptions too.</p>
+            <h2>Create a voice</h2>
+            <p>Design a new voice from a description, or upload your own clip to clone.</p>
           </div>
         </div>
 
-        <div class="model-grid" id="modelGrid"></div>
-
-        <div class="voices-block">
-          <div class="block-label">Voices <span id="voiceKindHint" class="kind-hint"></span></div>
-          <div class="chip-set" id="voiceChips"></div>
-          <form class="custom-voice" id="customVoiceForm">
-            <input id="customVoice" type="text" placeholder="Add a voice…" autocomplete="off" />
-            <button class="ghost-btn" type="submit">Add</button>
-          </form>
+        <div class="seg create-seg" id="createSeg">
+          <button type="button" data-mode="design" class="on">Design</button>
+          <button type="button" data-mode="upload">Upload your own</button>
         </div>
 
-        <div class="style-row">
-          <div class="block">
-            <div class="block-label">Style preset</div>
-            <div class="seg" id="presetSeg"></div>
-          </div>
-          <div class="block">
-            <div class="block-label">Speed</div>
-            <div class="seg" id="speedSeg">
-              <button type="button" data-speed="0">Preset</button>
-              <button type="button" data-speed="0.8">0.8×</button>
-              <button type="button" data-speed="0.9">0.9×</button>
-              <button type="button" data-speed="1.0">1.0×</button>
-              <button type="button" data-speed="1.1">1.1×</button>
+        <!-- Design mode -->
+        <form class="create-mode" id="designMode">
+          <div class="cv-unavailable" id="designUnavailable" hidden></div>
+          <div id="designFields">
+            <label class="cv-field">
+              <span>Model</span>
+              <select id="designModel"></select>
+            </label>
+            <label class="cv-field">
+              <span>Voice description</span>
+              <textarea id="designPrompt" rows="2" spellcheck="false" placeholder="Describe the narrator…"></textarea>
+            </label>
+            <div class="hint-block">
+              <p class="hint-lead">VoiceDesign follows <strong>concrete attributes</strong> best — tap to add:</p>
+              <div class="chip-row" id="promptChips">
+                <button type="button" class="chip" data-word="male">male</button>
+                <button type="button" class="chip" data-word="female">female</button>
+                <button type="button" class="chip" data-word="young">young</button>
+                <button type="button" class="chip" data-word="mature">mature</button>
+                <button type="button" class="chip" data-word="elderly">elderly</button>
+                <button type="button" class="chip" data-word="deep">deep</button>
+                <button type="button" class="chip" data-word="bright">bright</button>
+                <button type="button" class="chip" data-word="slow, measured">slow, measured</button>
+                <button type="button" class="chip" data-word="brisk">brisk</button>
+                <button type="button" class="chip" data-word="warm">warm</button>
+                <button type="button" class="chip" data-word="gravelly">gravelly</button>
+                <button type="button" class="chip" data-word="breathy">breathy</button>
+              </div>
+            </div>
+            <label class="cv-field">
+              <span>Sample text to speak</span>
+              <textarea id="designText" rows="2" spellcheck="false"></textarea>
+            </label>
+            <label class="cv-field cv-range">
+              <span>Variation <output id="designTempOut" class="mono">0.5</output></span>
+              <input type="range" id="designTemp" min="0.1" max="1.0" step="0.05" value="0.5" />
+              <span class="range-hint">lower = steadier, closer to the description · higher = more varied</span>
+            </label>
+            <div class="cv-row">
+              <label class="cv-num">How many
+                <input type="number" id="designN" min="1" max="6" value="3" />
+              </label>
+              <button class="primary-btn" id="designGenBtn" type="submit">Generate candidates</button>
+              <span class="action-note" id="designNote">Slow — ~15–60s for 3 voices.</span>
             </div>
           </div>
-        </div>
+          <div class="result-grid candidate-grid" id="candidateGrid"></div>
+        </form>
+
+        <!-- Upload mode -->
+        <form class="create-mode" id="uploadMode" hidden>
+          <div class="seg upload-source-seg" id="uploadSourceSeg">
+            <button type="button" data-source="record" class="on">Record</button>
+            <button type="button" data-source="file">Choose a file</button>
+          </div>
+
+          <!-- Record a clip from the mic -->
+          <div class="upload-source" id="recordSource">
+            <div class="record-box" id="recordBox">
+              <div class="record-controls">
+                <button type="button" class="primary-btn record-btn" id="recordBtn">● Record</button>
+                <button type="button" class="ghost-btn stop-btn" id="stopBtn" hidden>■ Stop</button>
+                <span class="record-status" id="recordStatus">Aim for a clear 5–15s clip in a quiet room.</span>
+              </div>
+              <div class="record-preview" id="recordPreview" hidden>
+                <audio controls id="recordAudio"></audio>
+                <button type="button" class="ghost-btn" id="reRecordBtn">Re-record</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Or pick an existing file -->
+          <div class="upload-source" id="fileSource" hidden>
+            <label class="cv-field">
+              <span>Audio clip <span class="kind-hint">— WAV recommended</span></span>
+              <input type="file" id="uploadFile" accept="audio/*" />
+            </label>
+          </div>
+
+          <label class="cv-field">
+            <span>Voice name</span>
+            <input type="text" id="uploadName" autocomplete="off" placeholder="My narrator" />
+          </label>
+          <label class="cv-field">
+            <span>What the clip says (needed for cloning)</span>
+            <textarea id="uploadRefText" rows="2" spellcheck="false" placeholder="Type the exact words spoken in the clip…"></textarea>
+          </label>
+          <div class="cv-row">
+            <button class="primary-btn" id="uploadBtn" type="submit">Save voice</button>
+            <span class="action-note" id="uploadNote">A transcript is required so we can clone the voice.</span>
+          </div>
+        </form>
       </section>
 
-      <!-- ACTION -->
-      <div class="action-row">
-        <button class="primary-btn" id="renderBtn" type="button">Render samples</button>
-        <div class="action-note" id="actionNote">Renders one clip per selected voice using the real CLI.</div>
-      </div>
-
-      <!-- RESULTS -->
-      <section class="panel results-panel" id="resultsPanel" hidden>
+      <!-- § 3 — NARRATE (use a voice) -->
+      <section class="panel" id="narratePanel">
         <div class="panel-head">
-          <span class="step">♪</span>
+          <span class="step">3</span>
           <div>
-            <h2>Comparison</h2>
-            <p>Newest on top. Switch model and render again to compare across models.</p>
+            <h2>Narrate</h2>
+            <p>Narrate any text in one of your saved voices. Each take is kept so you can compare.</p>
           </div>
-          <button class="ghost-btn clear-btn" id="clearBtn" type="button">Clear</button>
         </div>
-        <div class="result-grid" id="resultGrid"></div>
+
+        <div class="narrate-selected" id="narrateSelected">No voice selected — pick one from <strong>Your voices</strong> above.</div>
+
+        <label class="cv-field">
+          <span>Text to narrate</span>
+          <textarea id="narrateText" rows="3" spellcheck="false"></textarea>
+        </label>
+        <div class="action-row">
+          <button class="primary-btn" id="narrateBtn" type="button" disabled>Narrate in this voice</button>
+          <div class="action-note" id="narrateNote">Select a voice above first.</div>
+        </div>
+        <div class="result-grid narrate-takes" id="narrateTakes"></div>
       </section>
     </main>
 

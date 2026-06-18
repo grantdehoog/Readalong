@@ -15,6 +15,7 @@ import `readalong` and resolve the CLI:
 
 from __future__ import annotations
 
+import atexit
 import json
 import mimetypes
 import os
@@ -22,6 +23,8 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,8 +40,28 @@ JOBS = ROOT / "out" / "sampler" / "jobs"
 HF_MODELS = ROOT / "hf_models"
 SRC = ROOT / "src"
 
+VOICELAB = ROOT / "out" / "sampler" / "voicelab"
+VL_CAND = VOICELAB / "candidates"    # transient design candidates (pre-save)
+VL_CLONE = VOICELAB / "clones"       # Studio narration takes
+VL_LIB = VOICELAB / "library"        # saved voices: clips + voices.json index
+VL_INDEX = VL_LIB / "voices.json"
+
 UPLOADS.mkdir(parents=True, exist_ok=True)
 JOBS.mkdir(parents=True, exist_ok=True)
+for _d in (VOICELAB, VL_CAND, VL_CLONE, VL_LIB):
+    _d.mkdir(parents=True, exist_ok=True)
+
+# Models the Designer can create voices with (description -> voice).
+DESIGN_MODELS = [
+    {"id": "voicedesign", "name": "Qwen3-TTS 1.7B VoiceDesign",
+     "blurb": "Describe a narrator; the model designs the voice. Best quality."},
+]
+
+# Resident MLX inference server (scripts/tts_server.py) backing the Voice Designer.
+INFER_PORT = int(os.environ.get("INFER_PORT", "8123"))
+INFER_URL = f"http://127.0.0.1:{INFER_PORT}"
+BASE_VOICE = "warm mature literary audiobook narrator, restrained, reflective, clear"
+_infer_proc: subprocess.Popen | None = None
 
 # Make `readalong` importable for in-process text extraction and ensure the
 # subprocess CLI resolves the same package.
@@ -238,6 +261,113 @@ def run_sample(model: dict, voice: str, text: str, preset: str, speed: float) ->
     }
 
 
+# --- Voice Designer: candidates + cloning (via resident inference server) -----
+
+def _infer_up() -> bool:
+    try:
+        urllib.request.urlopen(INFER_URL + "/health", timeout=2)
+        return True
+    except Exception:
+        return False
+
+
+def spawn_inference_server() -> None:
+    """Start scripts/tts_server.py (resident MLX models) if not already up."""
+    global _infer_proc
+    if _infer_up():
+        return
+    if _infer_proc is None or _infer_proc.poll() is not None:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(SRC) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        log = open(VOICELAB / "_infer_server.log", "a")
+        _infer_proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "scripts" / "tts_server.py"), "--port", str(INFER_PORT)],
+            cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT,
+        )
+
+
+def ensure_inference_server(timeout: int = 90) -> bool:
+    spawn_inference_server()
+    for _ in range(timeout):
+        if _infer_up():
+            return True
+        if _infer_proc and _infer_proc.poll() is not None:
+            return False
+        time.sleep(1)
+    return False
+
+
+@atexit.register
+def _stop_inference():
+    if _infer_proc and _infer_proc.poll() is None:
+        _infer_proc.terminate()
+
+
+def infer_speak(model_key: str, text: str, *, timeout: int = 600, **kw) -> bytes:
+    """POST to the resident inference server; return WAV bytes (raises on error)."""
+    body = json.dumps({"model": model_key, "input": text, "response_format": "wav", **kw}).encode()
+    req = urllib.request.Request(INFER_URL + "/v1/audio/speech", data=body,
+                                 headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(e.read().decode()[:300]) from e
+
+
+def voicelab_config() -> dict:
+    """Designer availability + defaults (the voice *library* is fetched separately)."""
+    have = _have_module("mlx_audio")
+    vd = (ROOT / "hf_models/mlx-community__Qwen3-TTS-12Hz-1.7B-VoiceDesign-bf16").exists()
+    cl = (ROOT / "hf_models/Qwen__Qwen3-TTS-12Hz-0.6B-Base").exists()
+    available = have and vd and cl
+    reason = "" if available else "Needs mlx_audio + the VoiceDesign 1.7B and 0.6B Base models."
+    og = VOICELAB / "og_candidates" / "_text.txt"
+    sample = og.read_text().strip() if og.exists() else "The Salinas Valley is in Northern California."
+    return {"available": available, "reason": reason, "design_models": DESIGN_MODELS,
+            "base_voice": BASE_VOICE, "sample_text": sample}
+
+
+# --- Voice library (persistent, with provenance) -----------------------------
+
+def load_voices() -> list[dict]:
+    if VL_INDEX.exists():
+        try:
+            return json.loads(VL_INDEX.read_text())
+        except Exception:
+            return []
+    return []
+
+
+def write_voices(voices: list[dict]) -> None:
+    VL_INDEX.write_text(json.dumps(voices, indent=2) + "\n")
+
+
+def voice_public(v: dict) -> dict:
+    """Shape a stored voice for the API (adds a clip URL)."""
+    return {**v, "clip_url": f"/api/vl-audio?path=library/{v['clip']}"}
+
+
+def seed_voices() -> None:
+    """One-time: import the 3 pre-generated OG candidates as saved library voices."""
+    if load_voices():
+        return
+    og_dir = VOICELAB / "og_candidates"
+    og_text = (og_dir / "_text.txt").read_text().strip() if (og_dir / "_text.txt").exists() else ""
+    voices = []
+    for p in sorted(og_dir.glob("og_*.wav")):
+        vid = uuid.uuid4().hex[:10]
+        shutil.copyfile(p, VL_LIB / f"{vid}.wav")
+        voices.append({
+            "id": vid, "name": f"OG narrator {p.stem.split('_')[-1]}",
+            "source": "designed", "model": "voicedesign", "prompt": BASE_VOICE,
+            "ref_text": og_text, "clip": f"{vid}.wav",
+            "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+    if voices:
+        write_voices(voices)
+
+
 # --- HTTP handler ------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
@@ -298,19 +428,33 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/audio":
             self._handle_audio(query)
             return
+        if route == "/api/vl-audio":
+            self._handle_vl_audio(query)
+            return
+        if route == "/api/voices":
+            self._send_json({"voices": [voice_public(v) for v in load_voices()]})
+            return
         self._send_json({"error": "not found"}, 404)
 
     def do_POST(self):
         parsed = urlparse(self.path)
         route = parsed.path
         query = parse_qs(parsed.query)
-        if route == "/api/upload":
-            self._handle_upload(query)
-            return
-        if route == "/api/sample":
-            self._handle_sample()
-            return
-        self._send_json({"error": "not found"}, 404)
+        routes = {
+            "/api/upload": lambda: self._handle_upload(query),
+            "/api/sample": self._handle_sample,
+            "/api/voices/generate": self._handle_voices_generate,
+            "/api/voices/save": self._handle_voices_save,
+            "/api/voices/upload": lambda: self._handle_voices_upload(query),
+            "/api/voices/delete": self._handle_voices_delete,
+            "/api/voices/rename": self._handle_voices_rename,
+            "/api/narrate": self._handle_narrate,
+        }
+        handler = routes.get(route)
+        if handler:
+            handler()
+        else:
+            self._send_json({"error": "not found"}, 404)
 
     # -- endpoints --
     def _handle_config(self):
@@ -322,7 +466,175 @@ class Handler(BaseHTTPRequestHandler):
                 "voice_kind": m["voice_kind"], "voices": m["voices"],
                 "available": avail["available"], "reason": avail["reason"],
             })
-        self._send_json({"models": models, "presets": PRESETS})
+        self._send_json({"models": models, "presets": PRESETS, "voicelab": voicelab_config()})
+
+    def _handle_vl_audio(self, query):
+        rel = query.get("path", [""])[0]
+        if not rel or ".." in rel:
+            self._send_json({"error": "bad request"}, 400)
+            return
+        target = (VOICELAB / rel).resolve()
+        if not target.is_relative_to(VOICELAB.resolve()):
+            self._send_json({"error": "forbidden"}, 403)
+            return
+        self._send_file(target, "audio/wav")
+
+    def _body_json(self):
+        try:
+            return json.loads(self._read_body() or b"{}")
+        except json.JSONDecodeError:
+            self._send_json({"error": "invalid JSON"}, 400)
+            return None
+
+    def _handle_voices_generate(self):
+        """Design stage: render N candidate voices from a description (not yet saved)."""
+        payload = self._body_json()
+        if payload is None:
+            return
+        model = payload.get("model") or "voicedesign"
+        prompt = (payload.get("prompt") or BASE_VOICE).strip()
+        text = (payload.get("text") or "").strip()[:1500]
+        n = max(1, min(6, int(payload.get("n", 3) or 3)))
+        # Lower temperature = the voice sticks closer to the description / steadier.
+        temperature = max(0.1, min(1.0, float(payload.get("temperature", 0.5) or 0.5)))
+        if not text:
+            self._send_json({"error": "sample text required"}, 400)
+            return
+        if not ensure_inference_server():
+            self._send_json({"error": "inference server did not start (see voicelab/_infer_server.log)"}, 503)
+            return
+        job = uuid.uuid4().hex[:8]
+        (VL_CAND / job).mkdir(parents=True, exist_ok=True)
+        cands = []
+        for k in range(1, n + 1):
+            try:
+                audio = infer_speak(model, text, instruct=prompt, speed=0.92,
+                                    max_tokens=2200, temperature=temperature)
+            except Exception as exc:
+                self._send_json({"error": f"candidate {k} failed: {exc}"}, 502)
+                return
+            (VL_CAND / job / f"cand_{k}.wav").write_bytes(audio)
+            cid = f"candidates/{job}/cand_{k}"
+            cands.append({"candidate_id": cid, "url": f"/api/vl-audio?path={cid}.wav",
+                          "model": model, "prompt": prompt, "ref_text": text, "label": f"Take {k}"})
+        self._send_json({"ok": True, "candidates": cands})
+
+    def _handle_voices_save(self):
+        """Persist a chosen design candidate into the library, with provenance."""
+        payload = self._body_json()
+        if payload is None:
+            return
+        name = (payload.get("name") or "").strip()[:80]
+        candidate_id = (payload.get("candidate_id") or "").strip()
+        ref_text = (payload.get("ref_text") or "").strip()
+        if not (name and candidate_id and ref_text):
+            self._send_json({"error": "name, candidate_id and ref_text required"}, 400)
+            return
+        if ".." in candidate_id:
+            self._send_json({"error": "bad candidate_id"}, 400)
+            return
+        src = (VOICELAB / (candidate_id + ".wav")).resolve()
+        if not src.is_relative_to(VOICELAB.resolve()) or not src.exists():
+            self._send_json({"error": "candidate clip not found (regenerate and try again)"}, 404)
+            return
+        vid = uuid.uuid4().hex[:10]
+        shutil.copyfile(src, VL_LIB / f"{vid}.wav")
+        voice = {"id": vid, "name": name, "source": "designed",
+                 "model": payload.get("model") or "voicedesign",
+                 "prompt": (payload.get("prompt") or "").strip(),
+                 "ref_text": ref_text, "clip": f"{vid}.wav",
+                 "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+        voices = load_voices()
+        voices.append(voice)
+        write_voices(voices)
+        self._send_json({"ok": True, "voice": voice_public(voice)})
+
+    def _handle_voices_upload(self, query):
+        """Save the user's own audio clip as a reference voice."""
+        name = (query.get("name", [""])[0] or "").strip()[:80]
+        ref_text = (query.get("ref_text", [""])[0] or "").strip()
+        fname = (query.get("filename", ["voice.wav"])[0] or "voice.wav").lower()
+        data = self._read_body()
+        if not (name and ref_text):
+            self._send_json({"error": "name and ref_text (a transcript of the clip) are required"}, 400)
+            return
+        if not data:
+            self._send_json({"error": "empty audio upload"}, 400)
+            return
+        ext = next((e for e in (".wav", ".flac", ".ogg", ".mp3", ".m4a") if fname.endswith(e)), ".wav")
+        vid = uuid.uuid4().hex[:10]
+        (VL_LIB / f"{vid}{ext}").write_bytes(data)
+        voice = {"id": vid, "name": name, "source": "uploaded", "model": "upload",
+                 "prompt": "", "ref_text": ref_text, "clip": f"{vid}{ext}",
+                 "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+        voices = load_voices()
+        voices.append(voice)
+        write_voices(voices)
+        self._send_json({"ok": True, "voice": voice_public(voice)})
+
+    def _handle_voices_rename(self):
+        payload = self._body_json()
+        if payload is None:
+            return
+        vid = payload.get("id")
+        name = (payload.get("name") or "").strip()[:80]
+        voices = load_voices()
+        v = next((x for x in voices if x["id"] == vid), None)
+        if not v or not name:
+            self._send_json({"error": "voice not found or empty name"}, 400)
+            return
+        v["name"] = name
+        write_voices(voices)
+        self._send_json({"ok": True, "voice": voice_public(v)})
+
+    def _handle_voices_delete(self):
+        payload = self._body_json()
+        if payload is None:
+            return
+        vid = payload.get("id")
+        voices = load_voices()
+        v = next((x for x in voices if x["id"] == vid), None)
+        if not v:
+            self._send_json({"error": "voice not found"}, 404)
+            return
+        (VL_LIB / v["clip"]).unlink(missing_ok=True)
+        write_voices([x for x in voices if x["id"] != vid])
+        self._send_json({"ok": True})
+
+    def _handle_narrate(self):
+        """Studio: narrate text in a saved voice (clone its reference clip)."""
+        payload = self._body_json()
+        if payload is None:
+            return
+        vid = payload.get("voice_id")
+        text = (payload.get("text") or "").strip()[:4000]
+        v = next((x for x in load_voices() if x["id"] == vid), None)
+        if not v:
+            self._send_json({"error": "voice not found"}, 404)
+            return
+        if not text:
+            self._send_json({"error": "text required"}, 400)
+            return
+        if not v.get("ref_text"):
+            self._send_json({"error": "this voice has no transcript; cloning needs one"}, 400)
+            return
+        ref_path = VL_LIB / v["clip"]
+        if not ref_path.exists():
+            self._send_json({"error": "voice clip missing"}, 404)
+            return
+        if not ensure_inference_server():
+            self._send_json({"error": "inference server did not start"}, 503)
+            return
+        try:
+            audio = infer_speak("clone06", text, ref_audio=str(ref_path), ref_text=v["ref_text"],
+                                speed=0.92, max_tokens=2400)
+        except Exception as exc:
+            self._send_json({"error": f"narration failed: {exc}"}, 502)
+            return
+        out_name = uuid.uuid4().hex[:10] + ".wav"
+        (VL_CLONE / out_name).write_bytes(audio)
+        self._send_json({"ok": True, "url": f"/api/vl-audio?path=clones/{out_name}",
+                         "voice": v["name"]})
 
     def _handle_upload(self, query):
         name = (query.get("name", ["document.pdf"])[0]) or "document.pdf"
@@ -411,6 +723,11 @@ def main():
     print(f"Readalong Voice Lab → http://127.0.0.1:{PORT}/")
     print(f"  CLI: {sys.executable} -m readalong")
     print(f"  jobs: {JOBS}")
+    seed_voices()   # import the 3 OG candidates as initial library voices (first run only)
+    # Kick off the resident inference server so the Voice Designer is warm.
+    spawn_inference_server()
+    print(f"  inference server: {INFER_URL} (voice designer + narrate)")
+    print(f"  voices library: {len(load_voices())} saved")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
