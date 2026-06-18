@@ -37,6 +37,19 @@ struct BrandMark: View {
     }
 }
 
+// MARK: - Readalong wordmark tag (shown above a cover, not printed on it)
+
+struct ReadalongTag: View {
+    var size: CGFloat = 13
+    var body: some View {
+        Text("READALONG")
+            .font(.system(size: size, weight: .bold))
+            .tracking(size * 0.16)
+            .foregroundStyle(Brand.accent)
+            .accessibilityHidden(true)
+    }
+}
+
 // MARK: - Glass chip
 
 struct GlassChip: View {
@@ -117,20 +130,14 @@ struct GeneratedCover: View {
                         .font(.system(size: w * 0.1, weight: .semibold))
                         .foregroundStyle(.white.opacity(0.9))
                     Spacer()
+                    // Cover art carries only the title; author + the Readalong wordmark are
+                    // shown alongside/above the cover, not printed on it (issue #4).
                     if showTitle {
                         Text(book.title)
                             .font(.system(size: w * 0.135, weight: .heavy))
                             .foregroundStyle(.white)
                             .lineLimit(3).minimumScaleFactor(0.6)
                     }
-                    Text(book.author)
-                        .font(.system(size: w * 0.06, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.85))
-                    Text("READALONG")
-                        .font(.system(size: w * 0.05, weight: .bold))
-                        .tracking(w * 0.012)
-                        .foregroundStyle(book.accent2)
-                        .padding(.top, 6)
                 }
                 .padding(w * 0.12)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

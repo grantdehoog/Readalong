@@ -9,6 +9,8 @@ func a11yName(_ system: String, _ label: String?) -> String {
     case let s where s.hasPrefix("gobackward"): return "Skip back"
     case let s where s.hasPrefix("goforward"): return "Skip forward"
     case "bookmark", "bookmark.fill", "bookmark.circle.fill": return "Bookmark"
+    case "backward.end.fill": return "Previous bookmark"
+    case "forward.end.fill": return "Next bookmark"
     case "moon.zzz.fill": return "Sleep timer"
     case "speedometer": return "Playback speed"
     case "rectangle.expand.diagonal": return "Focus mode"

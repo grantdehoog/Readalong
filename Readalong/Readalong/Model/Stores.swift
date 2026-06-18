@@ -17,6 +17,7 @@ final class LibraryStore {
         guard book.isImported else { return }
         ImportedBooks.delete(bookId: book.id)
         ProgressStore.forget(bookId: book.id)
+        BookmarkStore.forget(bookId: book.id)
         reload()
     }
 
@@ -145,6 +146,15 @@ enum ImportedBooks {
 
         guard !pkg.title.trimmingCharacters(in: .whitespaces).isEmpty else { throw ImportError.invalid("readalong.json is missing a \"title\".") }
         guard !pkg.chapters.isEmpty else { throw ImportError.invalid("readalong.json lists no chapters.") }
+
+        // If the manifest doesn't name a cover but exactly one image file was uploaded,
+        // adopt it automatically as the artwork (issue #8).
+        if pkg.cover == nil {
+            let imageExts: Set<String> = ["png", "jpg", "jpeg", "heic", "heif", "webp"]
+            let images = ((try? fm.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)) ?? [])
+                .filter { imageExts.contains($0.pathExtension.lowercased()) }
+            if images.count == 1 { pkg.cover = images[0].lastPathComponent }
+        }
 
         // Verify every referenced file was uploaded (match by basename).
         func staged(_ ref: String) -> URL { staging.appendingPathComponent((ref as NSString).lastPathComponent) }

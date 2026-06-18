@@ -39,6 +39,16 @@ final class AudioController {
 
     private var remoteCommandsRegistered = false
 
+    /// Bookmarks for the current book (sorted), loaded on `load`; toggling persists via BookmarkStore.
+    private(set) var bookmarks: [BookmarkStore.Bookmark] = []
+
+    /// System output volume (0…1), observed so we can warn when it's muted. On tvOS this
+    /// reflects AirPods/Bluetooth output; HDMI/TV volume is the TV's own domain (reads full).
+    private(set) var outputVolume: Float = 1
+    private var volumeObservation: NSKeyValueObservation?
+    /// True when output is effectively silenced (or forced via the `volumeoff=1` screenshot hook).
+    var isVolumeOff: Bool { outputVolume <= 0.0001 || launchArg("volumeoff") == "1" }
+
     /// Quick-cycle presets for the transport speed pill.
     let speeds: [Float] = [0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
     /// Continuous range + grid for fine ("custom") speed editing in Settings.
@@ -113,10 +123,12 @@ final class AudioController {
 
     func load(_ b: Book, chapterIndex idx: Int = 0, autoplay: Bool = false, startAt: Double = 0) {
         book = b
+        bookmarks = BookmarkStore.list(for: b.id)
         let urls = Set(b.chapters.compactMap { $0.audioURL })
         sharedAudio = b.chapters.count > 1 && urls.count == 1 && b.chapters.allSatisfy { $0.audioURL != nil }
         player?.stop(); player = nil; loadedURL = nil
         registerRemoteCommands()
+        observeVolumeIfNeeded()
         loadChapter(idx, autoplay: autoplay, startAt: startAt)
     }
 
@@ -287,6 +299,80 @@ final class AudioController {
         else { sleepAt = nil }
     }
 
+    // MARK: bookmarks
+
+    var hasBookmarks: Bool { !bookmarks.isEmpty }
+
+    /// Is there a bookmark at (about) the current position in the current chapter?
+    var isBookmarkedHere: Bool {
+        bookmarks.contains { $0.chapter == chapterIndex && abs($0.time - currentTime) < 1.0 }
+    }
+
+    /// Bookmark positions (0…1) within the CURRENT chapter — drives the scrubber ticks.
+    var bookmarkFractions: [Double] {
+        let d = duration
+        guard d > 0 else { return [] }
+        return bookmarks.filter { $0.chapter == chapterIndex }.map { min(1, max(0, $0.time / d)) }
+    }
+
+    /// Display-line indices (in `lines`) that sit on a bookmark in the current chapter, so the
+    /// reader can box-highlight the bookmarked passage.
+    var bookmarkedLineIndices: Set<Int> {
+        var result = Set<Int>()
+        if !audioSegments.isEmpty {
+            let offset = max(0, lines.count - audioSegments.count)   // +1 for the prepended intro line
+            for m in bookmarks where m.chapter == chapterIndex {
+                result.insert(realIndex(forTime: m.time) + offset)
+            }
+        }
+        if let dbg = Int(launchArg("bookmarkline") ?? "") { result.insert(dbg) }   // screenshot hook
+        return result
+    }
+
+    /// Index of the real (audio) segment containing `t` (chapter-relative). Excludes the intro line.
+    private func realIndex(forTime t: Double) -> Int {
+        let segs = audioSegments
+        guard !segs.isEmpty else { return 0 }
+        var lo = 0, hi = segs.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if t < segs[mid].start { hi = mid - 1 }
+            else if t >= segs[mid].end { lo = mid + 1 }
+            else { return mid }
+        }
+        return max(0, min(segs.count - 1, lo - 1))
+    }
+
+    /// Add a bookmark at the current spot, or remove the one we're sitting on.
+    func toggleBookmark() {
+        guard let book else { return }
+        if isBookmarkedHere {
+            BookmarkStore.remove(bookId: book.id, chapter: chapterIndex, time: currentTime)
+        } else {
+            BookmarkStore.add(bookId: book.id, chapter: chapterIndex, time: currentTime)
+        }
+        bookmarks = BookmarkStore.list(for: book.id)
+    }
+
+    func nextBookmark() { jumpBookmark(forward: true) }
+    func prevBookmark() { jumpBookmark(forward: false) }
+
+    /// Jump to the next/previous bookmark in reading order, wrapping around the ends.
+    private func jumpBookmark(forward: Bool) {
+        guard !bookmarks.isEmpty else { return }
+        let target: BookmarkStore.Bookmark?
+        if forward {
+            target = bookmarks.first { $0.chapter > chapterIndex
+                || ($0.chapter == chapterIndex && $0.time > currentTime + 0.6) } ?? bookmarks.first
+        } else {
+            target = bookmarks.last { $0.chapter < chapterIndex
+                || ($0.chapter == chapterIndex && $0.time < currentTime - 0.6) } ?? bookmarks.last
+        }
+        guard let b = target else { return }
+        if b.chapter != chapterIndex { loadChapter(b.chapter, autoplay: isPlaying, startAt: b.time) }
+        else { seek(to: b.time) }
+    }
+
     // MARK: clock
 
     private func startTimer() {
@@ -346,6 +432,18 @@ final class AudioController {
         let s = AVAudioSession.sharedInstance()
         try? s.setCategory(.playback, mode: .spokenAudio)
         try? s.setActive(true)
+    }
+
+    /// Start watching the system output volume (once) so the UI can warn when it's muted.
+    private func observeVolumeIfNeeded() {
+        guard volumeObservation == nil else { return }
+        let s = AVAudioSession.sharedInstance()
+        try? s.setActive(true)
+        outputVolume = s.outputVolume
+        volumeObservation = s.observe(\.outputVolume, options: [.new]) { [weak self] session, _ in
+            let v = session.outputVolume
+            Task { @MainActor in self?.outputVolume = v }
+        }
     }
 
     // MARK: display-line splitting (long paragraphs → sentences)

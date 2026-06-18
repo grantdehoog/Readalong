@@ -51,7 +51,7 @@ struct RootView: View {
                 .tag(0)
 
             ReaderView()
-                .tabItem { Label("Now Reading", systemImage: "text.book.closed.fill") }
+                .tabItem { Label("Reading", systemImage: "text.book.closed.fill") }
                 .tag(1)
 
             SettingsView()

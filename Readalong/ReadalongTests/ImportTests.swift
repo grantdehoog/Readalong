@@ -53,6 +53,28 @@ final class ImportTests: ReadalongTestCase {
                        "a rejected oversized cover must not leave a half-installed book")
     }
 
+    func testLoneImageAutoUsedAsCover() throws {
+        // No cover named in the manifest, but a single image was uploaded → adopt it (issue #8).
+        let staging = makeStaging(manifest: TestPackage.manifest(cover: nil),
+                                  files: ["ch0.wav": TestPackage.fakeWav,
+                                          "ch0.sync.json": TestPackage.validSync,
+                                          "art.png": TestPackage.fakeCover])
+        let book = try ImportedBooks.installFromStaging(staging)
+        track(book)
+        let url = try XCTUnwrap(book.coverURL, "a lone uploaded image should be auto-used as the cover")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testMultipleImagesNotAutoPicked() throws {
+        // Ambiguous (two images, none named) → don't guess.
+        let staging = makeStaging(manifest: TestPackage.manifest(cover: nil),
+                                  files: ["ch0.wav": TestPackage.fakeWav, "ch0.sync.json": TestPackage.validSync,
+                                          "a.png": TestPackage.fakeCover, "b.jpg": TestPackage.fakeCover])
+        let book = try ImportedBooks.installFromStaging(staging)
+        track(book)
+        XCTAssertNil(book.coverURL)
+    }
+
     func testMultipleChapters() throws {
         let chapters = [
             ["title": "One", "audio": "a.wav", "sync": "a.json"],

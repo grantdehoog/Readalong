@@ -75,3 +75,49 @@ final class ProgressStoreTests: XCTestCase {
         XCTAssertEqual(ProgressStore.entry(for: "eoe"), .init(chapter: 0, time: 0))
     }
 }
+
+/// Tests for `BookmarkStore` — user bookmarks persisted across launches.
+final class BookmarkStoreTests: XCTestCase {
+    private var suiteName = ""
+    private var original: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "BookmarkStoreTests-\(UUID().uuidString)"
+        original = BookmarkStore.defaults
+        BookmarkStore.defaults = UserDefaults(suiteName: suiteName)!
+    }
+
+    override func tearDown() {
+        BookmarkStore.defaults.removePersistentDomain(forName: suiteName)
+        BookmarkStore.defaults = original
+        super.tearDown()
+    }
+
+    func testAddListAndOrder() {
+        BookmarkStore.add(bookId: "eoe", chapter: 1, time: 5)
+        BookmarkStore.add(bookId: "eoe", chapter: 0, time: 30)
+        let list = BookmarkStore.list(for: "eoe")
+        XCTAssertEqual(list.map(\.chapter), [0, 1])      // sorted by chapter then time
+        XCTAssertEqual(list.first?.time, 30)
+    }
+
+    func testDuplicateWithinToleranceIgnored() {
+        BookmarkStore.add(bookId: "eoe", chapter: 0, time: 30)
+        BookmarkStore.add(bookId: "eoe", chapter: 0, time: 30.4)   // within 1s → ignored
+        XCTAssertEqual(BookmarkStore.list(for: "eoe").count, 1)
+    }
+
+    func testRemoveNearest() {
+        BookmarkStore.add(bookId: "eoe", chapter: 0, time: 30)
+        BookmarkStore.remove(bookId: "eoe", chapter: 0, time: 30.2)
+        XCTAssertTrue(BookmarkStore.list(for: "eoe").isEmpty)
+    }
+
+    func testPersistsAndForget() {
+        BookmarkStore.add(bookId: "eoe", chapter: 2, time: 12)
+        XCTAssertEqual(BookmarkStore.list(for: "eoe").first?.time, 12)   // survives a fresh read
+        BookmarkStore.forget(bookId: "eoe")
+        XCTAssertTrue(BookmarkStore.list(for: "eoe").isEmpty)
+    }
+}

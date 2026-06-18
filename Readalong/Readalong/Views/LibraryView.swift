@@ -281,11 +281,14 @@ private struct BookCardStyle: ButtonStyle {
 
         var body: some View {
             VStack(alignment: .leading, spacing: 14) {
-                CoverView(book: book, width: LibraryLayout.cardWidth, corner: 20, flat: true)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20)
-                            .strokeBorder(Brand.accent.opacity(focused ? 1 : 0), lineWidth: 4)
-                    )
+                VStack(alignment: .leading, spacing: 7) {
+                    ReadalongTag(size: 12)
+                    CoverView(book: book, width: LibraryLayout.cardWidth, corner: 20, flat: true)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20)
+                                .strokeBorder(Brand.accent.opacity(focused ? 1 : 0), lineWidth: 4)
+                        )
+                }
                 VStack(alignment: .leading, spacing: 5) {
                     Text(book.title)
                         .font(.system(size: 20, weight: .semibold))

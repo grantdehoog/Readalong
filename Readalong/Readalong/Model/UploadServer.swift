@@ -339,7 +339,9 @@ final class UploadServer {
           (p.chapters||[]).forEach(function(c){if(c.audio)need.push(base(c.audio));if(c.sync)need.push(base(c.sync));});
           var want={};need.forEach(function(n){want[n.toLowerCase()]=1});
           var have={};
-          files=files.filter(function(f){var b=base(f.name).toLowerCase();if(want[b]){have[b]=1;return true}return false});
+          // Keep manifest-referenced files, plus any image (so a cover not listed in the
+          // manifest still uploads — the app auto-uses a lone image as the artwork).
+          files=files.filter(function(f){var b=base(f.name).toLowerCase();if(want[b]){have[b]=1;return true}return /\\.(png|jpe?g|heic|heif|webp)$/.test(b);});
           manifest={title:p.title||'',missing:need.filter(function(n){return !have[n.toLowerCase()]})};
         }catch(e){manifest={error:true}}
         render();

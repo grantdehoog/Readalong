@@ -68,3 +68,65 @@ enum ProgressStore {
         defaults.set(data, forKey: progressKey)
     }
 }
+
+/// Persists user bookmarks per book (chapter + position), saved to `UserDefaults`
+/// alongside `ProgressStore` so they survive relaunch, background eviction, and upgrade
+/// installs. Bookmarks let you mark spots and jump back/forward between them.
+enum BookmarkStore {
+    private static let key = "bookmarks.v1"
+
+    /// Backing store. A `var` only so tests can point it at a scratch suite.
+    static var defaults: UserDefaults = .standard
+
+    struct Bookmark: Codable, Equatable, Identifiable {
+        var chapter: Int
+        var time: Double
+        var id: String { "\(chapter)@\(Int((time * 1000).rounded()))" }
+    }
+
+    /// Bookmarks for a book, ordered by chapter then time.
+    static func list(for bookId: String) -> [Bookmark] {
+        (all()[bookId] ?? []).sorted { $0.chapter != $1.chapter ? $0.chapter < $1.chapter : $0.time < $1.time }
+    }
+
+    /// Add a bookmark, unless one already exists within `tolerance` seconds in that chapter.
+    static func add(bookId: String, chapter: Int, time: Double, tolerance: Double = 1.0) {
+        var map = all()
+        var marks = map[bookId] ?? []
+        let t = max(0, time), ch = max(0, chapter)
+        guard !marks.contains(where: { $0.chapter == ch && abs($0.time - t) < tolerance }) else { return }
+        marks.append(Bookmark(chapter: ch, time: t))
+        map[bookId] = marks
+        write(map)
+    }
+
+    /// Remove the bookmark nearest `time` in `chapter` (within `tolerance`); no-op if none.
+    static func remove(bookId: String, chapter: Int, time: Double, tolerance: Double = 1.0) {
+        var map = all()
+        guard var marks = map[bookId] else { return }
+        guard let idx = marks.enumerated()
+            .filter({ $0.element.chapter == chapter && abs($0.element.time - time) < tolerance })
+            .min(by: { abs($0.element.time - time) < abs($1.element.time - time) })?.offset else { return }
+        marks.remove(at: idx)
+        map[bookId] = marks.isEmpty ? nil : marks
+        write(map)
+    }
+
+    /// Drop all bookmarks for a book (when it's removed from the library).
+    static func forget(bookId: String) {
+        var map = all()
+        map.removeValue(forKey: bookId)
+        write(map)
+    }
+
+    private static func all() -> [String: [Bookmark]] {
+        guard let data = defaults.data(forKey: key),
+              let map = try? JSONDecoder().decode([String: [Bookmark]].self, from: data)
+        else { return [:] }
+        return map
+    }
+    private static func write(_ map: [String: [Bookmark]]) {
+        guard let data = try? JSONEncoder().encode(map) else { return }
+        defaults.set(data, forKey: key)
+    }
+}

@@ -3,47 +3,47 @@ import SwiftUI
 struct ReaderView: View {
     @Environment(AudioController.self) private var c
     @Environment(ThemeManager.self) private var settings
-    @Environment(\.colorScheme) private var scheme
     @State private var immersive = false
-    @State private var readerDark = false   // drives focus-mode dark scheme, toggled without animation
     @State private var cursor = 0           // focused/browsed line
     @State private var browsing = false     // user moved the cursor away from playback
+    @State private var lastTextSelect: Date?   // double-click detection on the text
     @FocusState private var focus: ReaderControl?   // normal reader (text + transport)
-    @FocusState private var immersiveFocused: Bool  // expanded focus mode
 
     private var highlightIndex: Int {
-        if immersive { return cursor }
-        return (focus == .text && browsing) ? cursor : c.activeIndex
+        (focus == .text && browsing) ? cursor : c.activeIndex
     }
 
     var body: some View {
         ZStack {
-            BackgroundBlooms(dimmed: immersive)
+            BackgroundBlooms()
             if c.book != nil {
-                if immersive {
-                    immersiveReader.transition(.opacity)
-                } else {
-                    normalReader.transition(.opacity)
-                }
+                normalReader
             } else {
                 ContentUnavailableView("Nothing playing", systemImage: "text.book.closed",
                                        description: Text("Choose a book from your Library."))
             }
         }
-        // Focus mode is a dark reading environment. The scheme is toggled without animation
-        // (see setImmersive) so the transition no longer flashes black→white.
-        .environment(\.colorScheme, readerDark ? .dark : scheme)
-        // In focus mode the ONLY exit is a left/right swipe — swallow Menu here so it can't
-        // drop out of (or navigate away from) the immersive reader.
-        .onExitCommand(perform: immersive ? { } : nil)
         .onChange(of: c.activeIndex) { _, i in
-            if (immersive || focus == .text) && !browsing { cursor = i }
+            if focus == .text && !browsing { cursor = i }
         }
         .onChange(of: focus) { _, f in
             if f == .text { cursor = max(0, c.activeIndex); browsing = false }
         }
+        // Focus mode is a full-screen cover, so the tab bar (Library / Reading / Settings) is
+        // gone entirely while reading — you can't drift up into it. Back exits it (issues #1/#2).
+        .fullScreenCover(isPresented: $immersive) {
+            FocusModeView(cursor: $cursor, browsing: $browsing,
+                          fontScale: settings.fontScale, onExit: exitFocusMode)
+        }
         .onAppear {
-            if launchArg("immersive") == "1" { readerDark = true; immersive = true; enterImmersive() }
+            if launchArg("immersive") == "1" {
+                if let cur = Int(launchArg("cursor") ?? "") {
+                    cursor = max(0, min(c.lines.count - 1, cur)); browsing = true
+                } else {
+                    cursor = max(0, c.activeIndex); browsing = false
+                }
+                immersive = true
+            }
         }
     }
 
@@ -65,7 +65,7 @@ struct ReaderView: View {
 
                 TransportBar(focus: $focus, onExpand: enterFocusMode)
                     .padding(.horizontal, Layout.edgeH)
-                    .padding(.bottom, compact ? 18 : 28)
+                    .padding(.bottom, compact ? 6 : 10)
             }
         }
     }
@@ -77,7 +77,7 @@ struct ReaderView: View {
     // This is a Button with a fully custom ButtonStyle (no system focus card / scale /
     // background) so Select fires in ONE press and up/down are captured for line scroll.
     private var textPanel: some View {
-        Button(action: seekToCursor) {
+        Button(action: handleTextSelect) {
             ReadingPanel(immersive: false, fontScale: settings.fontScale, highlightIndex: highlightIndex)
         }
         .buttonStyle(ReadingPanelStyle(hint: { AnyView(sameSizeHint) }))
@@ -99,6 +99,7 @@ struct ReaderView: View {
         HStack(spacing: 22) {
             Label("Scroll", systemImage: "arrow.up.arrow.down")
             Label("Jump to line", systemImage: "play.circle")
+            Label("Double-click: Focus", systemImage: "rectangle.expand.diagonal")
         }
         .font(.system(size: 18, weight: .semibold))
         .foregroundStyle(.secondary)
@@ -107,36 +108,80 @@ struct ReaderView: View {
         .padding(.top, 8)
     }
 
-    // MARK: focus mode (expanded line-cursor reader)
+    // MARK: actions
 
-    // Expanded focus mode: a Button + custom style (no system focus card) so a single
-    // Select jumps to the highlighted line and up/down scroll the lines. The ONLY way out
-    // is a left/right swipe (Menu is intercepted at the body level so it can't exit).
-    private var immersiveReader: some View {
-        Button(action: seekToCursor) {
-            ReadingPanel(immersive: true, fontScale: settings.fontScale, highlightIndex: cursor)
+    private func enterFocusMode() {
+        if !browsing { cursor = max(0, c.activeIndex) }   // keep a browsed cursor; else start at playback
+        immersive = true
+    }
+    private func exitFocusMode() { immersive = false; focus = .play }
+
+    /// Normal text: a single Select jumps playback to the line; a quick second Select
+    /// (double-click) opens the expanded Focus mode (issue #3).
+    private func handleTextSelect() {
+        let now = Date()
+        if let last = lastTextSelect, now.timeIntervalSince(last) < 0.4 {
+            lastTextSelect = nil
+            enterFocusMode()
+        } else {
+            lastTextSelect = now
+            seekToCursor()
         }
-        .buttonStyle(ReadingPanelStyle(immersive: true, hint: { AnyView(EmptyView()) }))
-        .focusEffectDisabled()           // keep focus mode dark — no light focus card flashing in
-        .focused($immersiveFocused)
-        .onMoveCommand { dir in
-            switch dir {
-            case .up:    browsing = true; cursor = max(0, cursor - 1)
-            case .down:  browsing = true; cursor = min(c.lines.count - 1, cursor + 1)
-            case .left, .right: exitImmersive()
-            default: break
-            }
-        }
-        .onPlayPauseCommand { c.toggle() }
-        .padding(.horizontal, 120).padding(.top, 24).padding(.bottom, 40)
-        .overlay(alignment: .top) { immersiveHint }
     }
 
-    private var immersiveHint: some View {
+    private func seekToCursor() {
+        guard c.lines.indices.contains(cursor) else { return }
+        c.seek(to: c.lines[cursor].start)
+        c.play()
+        browsing = false
+    }
+}
+
+// MARK: - Focus mode (full-screen, distraction-free line reader)
+
+/// Presented as a full-screen cover so the tab bar disappears entirely while reading.
+/// Up/down scroll lines, a single Select jumps playback to the highlighted line, and the
+/// Back button (or a left/right swipe) exits to the normal view.
+private struct FocusModeView: View {
+    @Environment(AudioController.self) private var c
+    @Binding var cursor: Int
+    @Binding var browsing: Bool
+    let fontScale: Double
+    let onExit: () -> Void
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        ZStack {
+            BackgroundBlooms(dimmed: true)
+            Button(action: jump) {
+                ReadingPanel(immersive: true, fontScale: fontScale, highlightIndex: cursor)
+            }
+            .buttonStyle(ReadingPanelStyle(immersive: true, hint: { AnyView(EmptyView()) }))
+            .focusEffectDisabled()
+            .focused($focused)
+            .onMoveCommand { dir in
+                switch dir {
+                case .up:    browsing = true; cursor = max(0, cursor - 1)
+                case .down:  browsing = true; cursor = min(c.lines.count - 1, cursor + 1)
+                case .left, .right: onExit()
+                default: break
+                }
+            }
+            .onPlayPauseCommand { c.toggle() }
+            .padding(.horizontal, 120).padding(.top, 24).padding(.bottom, 40)
+            .overlay(alignment: .top) { hint }
+        }
+        .environment(\.colorScheme, .dark)
+        .onExitCommand(perform: onExit)              // Back button exits (issue #2)
+        .onChange(of: c.activeIndex) { _, i in if !browsing { cursor = i } }
+        .onAppear { DispatchQueue.main.async { focused = true } }
+    }
+
+    private var hint: some View {
         HStack(spacing: 22) {
             Label("Scroll", systemImage: "arrow.up.arrow.down")
             Label("Jump to line", systemImage: "play.circle")
-            Label("Exit", systemImage: "arrow.left.and.right")
+            Label("Back to exit", systemImage: "arrow.left")
         }
         .font(.system(size: 20, weight: .semibold))
         .foregroundStyle(.secondary)
@@ -145,31 +190,7 @@ struct ReaderView: View {
         .padding(.top, 10)
     }
 
-    // MARK: actions
-
-    private func enterFocusMode() { setImmersive(true) }
-    private func exitImmersive()  { setImmersive(false) }
-
-    /// Toggle the expanded focus mode. The dark color scheme is switched in a
-    /// non-animated transaction so SwiftUI doesn't cross-fade it (the cause of the
-    /// black→white flash); only the dim + content cross-fade are animated.
-    private func setImmersive(_ on: Bool) {
-        var instant = Transaction(); instant.disablesAnimations = true
-        withTransaction(instant) { readerDark = on }
-        withAnimation(.easeInOut(duration: 0.4)) { immersive = on }
-        if on { enterImmersive() } else { focus = .expand }
-    }
-
-    private func enterImmersive() {
-        if let cur = Int(launchArg("cursor") ?? "") {   // screenshot hook
-            cursor = max(0, min(c.lines.count - 1, cur)); browsing = true
-        } else {
-            cursor = max(0, c.activeIndex); browsing = false
-        }
-        DispatchQueue.main.async { immersiveFocused = true }
-    }
-
-    private func seekToCursor() {
+    private func jump() {
         guard c.lines.indices.contains(cursor) else { return }
         c.seek(to: c.lines[cursor].start)
         c.play()
@@ -228,8 +249,12 @@ private struct CoverColumn: View {
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 14 : 18) {
             // Title shows below (see Text(book.title)); suppress the on-cover overlay so it
-            // isn't duplicated on generated covers (issue #7).
-            CoverView(book: book, width: coverWidth, showTitleOverlay: false)
+            // isn't duplicated on generated covers (issue #7). The Readalong wordmark sits
+            // above the cover rather than printed on it (issue #4).
+            VStack(alignment: .leading, spacing: compact ? 6 : 8) {
+                ReadalongTag(size: 16)
+                CoverView(book: book, width: coverWidth, showTitleOverlay: false)
+            }
             VStack(alignment: .leading, spacing: compact ? 4 : 6) {
                 Text(book.title).font(.system(size: titleSize, weight: .bold))
                     .foregroundStyle(.primary).lineLimit(2)
@@ -293,13 +318,15 @@ private struct ReadingPanel: View {
     let highlightIndex: Int
 
     var body: some View {
-        ScrollViewReader { proxy in
+        let marked = c.bookmarkedLineIndices
+        return ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: (immersive ? 36 : 30) * fontScale) {
                     ForEach(c.lines) { seg in
                         LyricLine(text: seg.text,
                                   active: seg.index == highlightIndex,
                                   near: abs(seg.index - highlightIndex) == 1,
+                                  bookmarked: marked.contains(seg.index),
                                   immersive: immersive, fontScale: fontScale)
                             .id(seg.index)
                     }
@@ -329,9 +356,11 @@ private struct ReadingPanel: View {
 }
 
 private struct LyricLine: View {
+    @Environment(\.colorScheme) private var scheme
     let text: String
     let active: Bool
     let near: Bool
+    var bookmarked: Bool = false
     let immersive: Bool
     let fontScale: Double
 
@@ -347,6 +376,17 @@ private struct LyricLine: View {
             .foregroundStyle(style)
             .lineSpacing(7)
             .padding(.leading, 26)
+            // Translucent box around a bookmarked passage. Drawn as an inflated background so it
+            // never changes the line's layout, and scheme-aware so it reads on light AND dark.
+            .background {
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Brand.accent2.opacity(scheme.isDark ? 0.16 : 0.30))
+                    .overlay(RoundedRectangle(cornerRadius: 16)
+                        .strokeBorder(Brand.accent2.opacity(scheme.isDark ? 0.55 : 0.85), lineWidth: 2))
+                    .padding(EdgeInsets(top: -7, leading: 14, bottom: -7, trailing: -14))
+                    .opacity(bookmarked ? 1 : 0)
+                    .animation(.easeInOut(duration: 0.25), value: bookmarked)
+            }
             .overlay(alignment: .leading) {
                 Capsule().fill(Brand.accent).frame(width: 7).padding(.vertical, 4)
                     .opacity(active ? 1 : 0)
