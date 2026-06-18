@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Readalong · Voice Lab</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div class="bg"></div>
+
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">R</div>
+        <div>
+          <div class="brand-title">Voice Lab</div>
+          <div class="brand-subtitle">Readalong sampler</div>
+        </div>
+      </div>
+      <div class="top-meta" id="topMeta">Sample voices &amp; models on your own text</div>
+    </header>
+
+    <main class="page">
+      <!-- STEP 1 — SOURCE -->
+      <section class="panel">
+        <div class="panel-head">
+          <span class="step">1</span>
+          <div>
+            <h2>Source text</h2>
+            <p>Drop a PDF or text file. We extract a short excerpt to narrate.</p>
+          </div>
+        </div>
+
+        <label class="dropzone" id="dropzone" for="fileInput">
+          <input id="fileInput" type="file" accept=".pdf,.txt,.md,application/pdf" hidden />
+          <div class="dz-inner">
+            <div class="dz-icon">＋</div>
+            <div class="dz-text" id="dzText">
+              <strong>Upload a book</strong>
+              <span>PDF, .txt or .md — or just edit the sample text below</span>
+            </div>
+          </div>
+        </label>
+
+        <div class="doc-row" id="docRow" hidden>
+          <div class="doc-chip">
+            <span class="doc-name" id="docName">—</span>
+            <span class="doc-stat" id="docStat"></span>
+          </div>
+          <div class="range-controls">
+            <label>Pages
+              <input type="number" id="pageStart" min="1" value="1" />–<input type="number" id="pageEnd" min="1" value="6" />
+            </label>
+            <label>Length
+              <input type="range" id="maxChars" min="200" max="2000" step="100" value="700" />
+              <span id="maxCharsVal" class="mono">700</span>
+            </label>
+            <button class="ghost-btn" id="refreshExcerpt" type="button">Refresh excerpt</button>
+          </div>
+        </div>
+
+        <textarea id="excerpt" class="excerpt" spellcheck="false" rows="5"></textarea>
+        <div class="hint"><span id="excerptCount">0</span> characters · this exact text is sent to the model</div>
+      </section>
+
+      <!-- STEP 2 — VOICE & MODEL -->
+      <section class="panel">
+        <div class="panel-head">
+          <span class="step">2</span>
+          <div>
+            <h2>Model &amp; voice</h2>
+            <p>Pick a model, then choose voices to compare. Add your own descriptions too.</p>
+          </div>
+        </div>
+
+        <div class="model-grid" id="modelGrid"></div>
+
+        <div class="voices-block">
+          <div class="block-label">Voices <span id="voiceKindHint" class="kind-hint"></span></div>
+          <div class="chip-set" id="voiceChips"></div>
+          <form class="custom-voice" id="customVoiceForm">
+            <input id="customVoice" type="text" placeholder="Add a voice…" autocomplete="off" />
+            <button class="ghost-btn" type="submit">Add</button>
+          </form>
+        </div>
+
+        <div class="style-row">
+          <div class="block">
+            <div class="block-label">Style preset</div>
+            <div class="seg" id="presetSeg"></div>
+          </div>
+          <div class="block">
+            <div class="block-label">Speed</div>
+            <div class="seg" id="speedSeg">
+              <button type="button" data-speed="0">Preset</button>
+              <button type="button" data-speed="0.8">0.8×</button>
+              <button type="button" data-speed="0.9">0.9×</button>
+              <button type="button" data-speed="1.0">1.0×</button>
+              <button type="button" data-speed="1.1">1.1×</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ACTION -->
+      <div class="action-row">
+        <button class="primary-btn" id="renderBtn" type="button">Render samples</button>
+        <div class="action-note" id="actionNote">Renders one clip per selected voice using the real CLI.</div>
+      </div>
+
+      <!-- RESULTS -->
+      <section class="panel results-panel" id="resultsPanel" hidden>
+        <div class="panel-head">
+          <span class="step">♪</span>
+          <div>
+            <h2>Comparison</h2>
+            <p>Newest on top. Switch model and render again to compare across models.</p>
+          </div>
+          <button class="ghost-btn clear-btn" id="clearBtn" type="button">Clear</button>
+        </div>
+        <div class="result-grid" id="resultGrid"></div>
+      </section>
+    </main>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

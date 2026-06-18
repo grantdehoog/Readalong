@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "readalong"
+version = "0.1.0"
+description = "Local audiobook/read-along CLI for long PDFs and text files."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "huggingface-hub>=1.0",
+  "requests>=2.31",
+  "pypdf>=4.0",
+  "numpy>=1.23",
+  "soundfile>=0.12",
+]
+
+[project.optional-dependencies]
+kokoro = ["kokoro"]
+# Resident model servers for the LLM-judge pipeline:
+#   mlx_lm.server (judge) + scripts/tts_server.py (TTS, via mlx-audio).
+# setuptools<81 because mlx_audio.server -> webrtcvad still imports pkg_resources.
+server = ["mlx-audio", "mlx-lm", "uvicorn", "fastapi", "webrtcvad", "setuptools<81"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+readalong = "readalong.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

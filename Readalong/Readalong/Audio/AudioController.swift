@@ -1,0 +1,458 @@
+import SwiftUI
+import AVFoundation
+import MediaPlayer
+import Observation
+
+@MainActor
+@Observable
+final class AudioController {
+    private(set) var book: Book?
+    private(set) var chapterIndex = 0
+    var currentTime: Double = 0
+    var isPlaying = false
+    var rate: Float = 1.0
+    var skipBack: Double = 15
+    var skipForward: Double = 30
+    var sleepAt: Date?
+
+    private var player: AVAudioPlayer?
+    private var timer: Timer?
+    private var virtual = false
+    private var lastTick: Date?
+    private var lastSave = Date.distantPast
+    /// URL currently loaded into `player` — lets a shared combined-audio book reuse
+    /// one player across chapters instead of reloading the file each time.
+    private var loadedURL: URL?
+    /// True when every chapter points at the same audio file (v2 packages): we then
+    /// play one file and seek/clamp to each chapter's `audioStart` window.
+    private var sharedAudio = false
+
+    /// How long the synthetic chapter-intro line is held before the spoken audio starts.
+    let introDuration: Double = 3
+    /// True while the chapter-intro line is showing and audio is paused at the chapter
+    /// start. Drives the highlight/caret on the synthetic intro line (see `activeIndex`).
+    private(set) var introActive = false
+    private var introTimer: Timer?
+    /// Real display segments for the current chapter (intro line excluded). `lines`
+    /// shows these re-indexed after the intro; all timing/seeking uses these times.
+    private var audioSegments: [SyncSegment] = []
+
+    private var remoteCommandsRegistered = false
+
+    /// Quick-cycle presets for the transport speed pill.
+    let speeds: [Float] = [0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0]
+    /// Continuous range + grid for fine ("custom") speed editing in Settings.
+    let minRate: Float = 0.5
+    let maxRate: Float = 3.0
+    let rateStep: Float = 0.05
+
+    var currentChapter: Chapter? {
+        guard let book, book.chapters.indices.contains(chapterIndex) else { return nil }
+        return book.chapters[chapterIndex]
+    }
+    /// Display lines for the current chapter — long paragraphs are split into sentences
+    /// with interpolated timings so the highlight advances and scrolls through them.
+    private(set) var lines: [SyncSegment] = []
+
+    var chapterTitle: String { currentChapter?.title ?? "" }
+    /// Prefer the real audio file length for the current chapter; fall back to the sync duration.
+    var duration: Double {
+        guard let ch = currentChapter else { return 0 }
+        if sharedAudio { return ch.duration }   // player holds the whole book; use the chapter's length
+        if !virtual, let d = player?.duration, d > 0 { return d }
+        return ch.duration
+    }
+    var segments: [SyncSegment] { lines }
+    var progress: Double { duration > 0 ? min(1, currentTime / duration) : 0 }
+    var hasNextChapter: Bool { (book?.chapters.count ?? 0) > chapterIndex + 1 }
+    var hasPrevChapter: Bool { chapterIndex > 0 }
+
+    var sleepRemaining: Double? { sleepAt.map { max(0, $0.timeIntervalSinceNow) } }
+
+    /// Displayed active line. While the intro is holding, that's the synthetic intro
+    /// line at displayed index 0; otherwise it's the real segment shifted by +1 to
+    /// account for the prepended intro line.
+    var activeIndex: Int {
+        guard !lines.isEmpty else { return -1 }
+        if introActive { return 0 }
+        let i = realActiveIndex
+        return i < 0 ? 0 : i + 1
+    }
+
+    /// Binary search over the real (audio) segments by chapter-relative `currentTime`.
+    private var realActiveIndex: Int {
+        let segs = audioSegments
+        guard !segs.isEmpty else { return -1 }
+        let t = currentTime
+        var lo = 0, hi = segs.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if t < segs[mid].start { hi = mid - 1 }
+            else if t >= segs[mid].end { lo = mid + 1 }
+            else { return mid }
+        }
+        return max(0, min(segs.count - 1, lo - 1))
+    }
+
+    /// Fraction (0…1) of the way through the currently-active segment — for scrolling long paragraphs.
+    var activeSegmentFraction: Double {
+        if introActive { return min(1, max(0, currentTime / introDuration)) }
+        let i = realActiveIndex
+        guard audioSegments.indices.contains(i) else { return 0 }
+        let s = audioSegments[i]
+        return min(1, max(0, (currentTime - s.start) / s.duration))
+    }
+
+    var activeText: String {
+        if introActive { return lines.first?.text ?? "" }
+        let i = realActiveIndex
+        return audioSegments.indices.contains(i) ? audioSegments[i].text : ""
+    }
+
+    // MARK: load
+
+    func load(_ b: Book, chapterIndex idx: Int = 0, autoplay: Bool = false, startAt: Double = 0) {
+        book = b
+        let urls = Set(b.chapters.compactMap { $0.audioURL })
+        sharedAudio = b.chapters.count > 1 && urls.count == 1 && b.chapters.allSatisfy { $0.audioURL != nil }
+        player?.stop(); player = nil; loadedURL = nil
+        registerRemoteCommands()
+        loadChapter(idx, autoplay: autoplay, startAt: startAt)
+    }
+
+    func loadChapter(_ idx: Int, autoplay: Bool = false, startAt: Double = 0) {
+        guard let book, book.chapters.indices.contains(idx) else { return }
+        stopTimer(); cancelIntro()
+        chapterIndex = idx
+        let ch = book.chapters[idx]
+        audioSegments = Self.displayLines(ch.segments)
+        lines = withIntroLine(audioSegments, title: introTitle(for: idx))
+        currentTime = max(0, min(ch.duration, startAt))
+        isPlaying = false
+
+        var url: URL?
+        if let res = ch.audioResource { url = Bundle.main.url(forResource: res, withExtension: "wav") }
+        else { url = ch.audioURL }
+
+        if let url {
+            // Reuse the existing player when the file is unchanged (shared combined audio);
+            // otherwise (re)load it.
+            if url != loadedURL || player == nil {
+                player?.stop()
+                configureSession()
+                player = try? AVAudioPlayer(contentsOf: url)
+                player?.enableRate = true
+                player?.prepareToPlay()
+                loadedURL = (player != nil) ? url : nil
+            }
+            virtual = (player == nil)
+            player?.currentTime = ch.audioStart + currentTime    // chapter window into the file
+        } else {
+            player?.stop(); player = nil; loadedURL = nil; virtual = true
+        }
+        updateNowPlaying()
+        // A freshly-begun chapter (start of the chapter) gets the spoken intro pause;
+        // resuming mid-chapter just plays from the saved spot. The screenshot harness
+        // (deep-link launch args) skips the hold so deterministic shots aren't gated on it.
+        if autoplay {
+            let scripted = launchArg("playing") != nil || launchArg("time") != nil
+            if currentTime <= 0.01 && !scripted { playFromChapterStart() } else { play() }
+        }
+    }
+
+    /// Synthetic intro line text for a chapter — its own title, or a generated
+    /// "Chapter N" when the package didn't name it.
+    private func introTitle(for idx: Int) -> String {
+        let t = book?.chapters[idx].title.trimmingCharacters(in: .whitespaces) ?? ""
+        return t.isEmpty ? "Chapter \(idx + 1)" : t
+    }
+
+    func nextChapter() { if hasNextChapter { loadChapter(chapterIndex + 1, autoplay: isPlaying); saveProgress() } }
+    func prevChapter() { if hasPrevChapter { loadChapter(chapterIndex - 1, autoplay: isPlaying); saveProgress() } }
+
+    // MARK: transport
+
+    func play() {
+        guard book != nil else { return }
+        cancelIntro()
+        if currentTime >= duration { currentTime = 0 }
+        isPlaying = true
+        lastTick = Date()
+        if !virtual, let p = player {
+            p.enableRate = true
+            p.currentTime = (currentChapter?.audioStart ?? 0) + currentTime   // re-anchor in the file
+            p.play(); p.rate = rate
+        }
+        startTimer()
+        updateNowPlaying()
+    }
+
+    /// Begin a freshly-started chapter: show the synthetic intro line and hold for
+    /// ~`introDuration` seconds (audio paused at the chapter start), then play the
+    /// spoken audio from the chapter beginning.
+    func playFromChapterStart() {
+        guard book != nil else { return }
+        cancelIntro()
+        currentTime = 0
+        isPlaying = true                 // transport reads as "playing" during the pause
+        introActive = true
+        lastTick = Date()
+        if !virtual, let p = player {
+            p.currentTime = currentChapter?.audioStart ?? 0   // parked at the chapter start
+        }
+        startTimer()                     // running, but `tick` is gated while introActive
+        updateNowPlaying()
+        let t = Timer(timeInterval: introDuration, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.finishIntro() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        introTimer = t
+    }
+
+    /// Intro hold elapsed → start the real spoken audio from the chapter start.
+    private func finishIntro() {
+        guard introActive else { return }
+        introActive = false
+        introTimer?.invalidate(); introTimer = nil
+        guard isPlaying else { return }
+        lastTick = Date()
+        if !virtual, let p = player {
+            p.enableRate = true
+            p.currentTime = (currentChapter?.audioStart ?? 0) + currentTime
+            p.play(); p.rate = rate
+        }
+        updateNowPlaying()
+    }
+
+    private func cancelIntro() { introActive = false; introTimer?.invalidate(); introTimer = nil }
+
+    func pause() {
+        cancelIntro()
+        isPlaying = false; player?.pause(); stopTimer(); saveProgress()
+        updateNowPlaying()
+    }
+    func toggle() { isPlaying ? pause() : play() }
+
+    func seekRelative(_ delta: Double) { seek(to: currentTime + delta) }
+    /// Skip back, then snap to the start of the line we landed in so reading resumes
+    /// at the beginning of that line.
+    func seekBackward() { seek(to: snapToLineStart(currentTime - skipBack)) }
+    /// Skip forward, then snap to the start of the line we landed in.
+    func seekForward() { seek(to: snapToLineStart(currentTime + skipForward)) }
+
+    /// Snap a chapter-relative time to the START of the (real) segment that contains it,
+    /// using the same binary search as the highlight. Respects chapter-relative timing.
+    private func snapToLineStart(_ t: Double) -> Double {
+        let clamped = max(0, min(duration, t))
+        let segs = audioSegments
+        guard !segs.isEmpty else { return clamped }
+        var lo = 0, hi = segs.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if clamped < segs[mid].start { hi = mid - 1 }
+            else if clamped >= segs[mid].end { lo = mid + 1 }
+            else { return segs[mid].start }
+        }
+        let i = max(0, min(segs.count - 1, lo - 1))
+        return segs[i].start
+    }
+
+    func seek(to t: Double) {
+        cancelIntro()
+        currentTime = max(0, min(duration, t))
+        player?.currentTime = (currentChapter?.audioStart ?? 0) + currentTime
+        lastTick = Date()
+        saveProgress()
+        updateNowPlaying()
+    }
+
+    /// Set the rate, snapped to the 0.05 grid and clamped to the allowed range.
+    func setRate(_ r: Float) {
+        let snapped = (r / rateStep).rounded() * rateStep
+        rate = min(maxRate, max(minRate, snapped))
+        if !virtual, isPlaying, !introActive { player?.rate = rate }
+        updateNowPlaying()
+    }
+    /// Transport pill: jump to the next preset above the current rate (wraps).
+    func cycleSpeed() {
+        setRate(speeds.first { $0 > rate + 0.001 } ?? speeds.first!)
+    }
+    /// Settings stepper: nudge by one fine step (custom speeds between presets).
+    func nudgeRate(_ steps: Int) { setRate(rate + Float(steps) * rateStep) }
+
+    // MARK: sleep timer
+
+    func setSleep(minutes: Int?) {
+        if let minutes { sleepAt = Date().addingTimeInterval(Double(minutes) * 60) }
+        else { sleepAt = nil }
+    }
+
+    // MARK: clock
+
+    private func startTimer() {
+        stopTimer()
+        let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+    private func stopTimer() { timer?.invalidate(); timer = nil }
+
+    private func tick() {
+        guard isPlaying else { return }
+        if let at = sleepAt, Date() >= at { sleepAt = nil; pause(); return }
+        if introActive { return }   // holding on the intro line — don't advance the clock yet
+        if virtual {
+            let now = Date()
+            currentTime = min(duration, currentTime + now.timeIntervalSince(lastTick ?? now) * Double(rate))
+            lastTick = now
+            if currentTime >= duration - 0.01 { advanceOrStop() }
+        } else if let p = player {
+            currentTime = p.currentTime - (currentChapter?.audioStart ?? 0)
+            if sharedAudio {
+                // One file spans every chapter: advance at the chapter's end window
+                // (the player keeps running into the next chapter's audio).
+                if currentTime >= duration - 0.05 { advanceOrStop() }
+            } else if !p.isPlaying, p.currentTime >= max(0, p.duration - 0.4) {
+                // Separate per-chapter file: end when the player actually finishes.
+                advanceOrStop()
+            }
+        }
+        saveProgressThrottled()
+    }
+
+    // MARK: progress persistence
+
+    /// Persist the current book/chapter/position so the app resumes here next launch.
+    func saveProgress() {
+        guard let book else { return }
+        ProgressStore.save(bookId: book.id, chapter: chapterIndex, time: currentTime)
+        lastSave = Date()
+    }
+
+    /// Save at most once every `minInterval` seconds — called from the playback tick
+    /// so a long listen is checkpointed without hammering `UserDefaults` 20×/second.
+    private func saveProgressThrottled(_ minInterval: TimeInterval = 5) {
+        if Date().timeIntervalSince(lastSave) >= minInterval { saveProgress() }
+    }
+
+    private func advanceOrStop() {
+        if hasNextChapter { loadChapter(chapterIndex + 1, autoplay: true) }
+        else { currentTime = duration; pause() }
+    }
+
+    private func configureSession() {
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playback, mode: .spokenAudio)
+        try? s.setActive(true)
+    }
+
+    // MARK: display-line splitting (long paragraphs → sentences)
+
+    static func displayLines(_ segs: [SyncSegment]) -> [SyncSegment] {
+        var out: [SyncSegment] = []
+        for seg in segs {
+            let sentences = splitSentences(seg.text)
+            if sentences.count <= 1 || seg.text.count < 150 {
+                out.append(SyncSegment(index: out.count, start: seg.start, end: seg.end, text: seg.text))
+            } else {
+                let total = Double(sentences.reduce(0) { $0 + $1.count })
+                var t = seg.start
+                for (k, sent) in sentences.enumerated() {
+                    let dur = (seg.end - seg.start) * Double(sent.count) / max(1, total)
+                    let end = (k == sentences.count - 1) ? seg.end : t + dur
+                    out.append(SyncSegment(index: out.count, start: t, end: end, text: sent))
+                    t = end
+                }
+            }
+        }
+        return out.isEmpty ? segs : out
+    }
+
+    static func splitSentences(_ s: String) -> [String] {
+        var result: [String] = []
+        s.enumerateSubstrings(in: s.startIndex..., options: .bySentences) { sub, _, _, _ in
+            if let t = sub?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                result.append(t)
+            }
+        }
+        return result.isEmpty ? [s] : result
+    }
+
+    /// Prepend a synthetic chapter-intro line (occupying `[0, introDuration)`) to the
+    /// displayed lines and re-index the real segments to follow it. The real segments
+    /// keep their original `start`/`end` times so the rest of the chapter stays in sync;
+    /// only their display `index` shifts by +1.
+    private func withIntroLine(_ segs: [SyncSegment], title: String) -> [SyncSegment] {
+        let intro = SyncSegment(index: 0, start: 0, end: introDuration, text: title)
+        let shifted = segs.map {
+            SyncSegment(index: $0.index + 1, start: $0.start, end: $0.end, text: $0.text)
+        }
+        return [intro] + shifted
+    }
+
+    // MARK: - Remote command center + Now Playing
+    //
+    // NOTE: the Siri Remote's dedicated MUTE button is a TV / HDMI-CEC volume control
+    // handled by the television (not a media remote command), so an app cannot intercept
+    // it — mute cannot be handled in-app. Play/pause, skip, and Control Center routing
+    // below DO reach the app even when the reader view isn't focused.
+
+    private func registerRemoteCommands() {
+        guard !remoteCommandsRegistered else { updateNowPlaying(); return }
+        remoteCommandsRegistered = true
+        let cc = MPRemoteCommandCenter.shared()
+
+        // Remote command handlers are delivered on the main thread, so hop onto the main
+        // actor and run the matching controller method. We re-resolve the live controller
+        // from the environment-held instance via a weak capture.
+        cc.togglePlayPauseCommand.isEnabled = true
+        cc.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.toggle() }; return .success
+        }
+        cc.playCommand.isEnabled = true
+        cc.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in if self?.isPlaying == false { self?.play() } }; return .success
+        }
+        cc.pauseCommand.isEnabled = true
+        cc.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in if self?.isPlaying == true { self?.pause() } }; return .success
+        }
+        cc.skipForwardCommand.isEnabled = true
+        cc.skipForwardCommand.preferredIntervals = [NSNumber(value: skipForward)]
+        cc.skipForwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.seekForward() }; return .success
+        }
+        cc.skipBackwardCommand.isEnabled = true
+        cc.skipBackwardCommand.preferredIntervals = [NSNumber(value: skipBack)]
+        cc.skipBackwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.seekBackward() }; return .success
+        }
+
+        updateNowPlaying()
+    }
+
+    /// Keep the system Now Playing info (Control Center / TV overlay) current. Called on
+    /// load, play, pause, seek, rate change, and chapter change.
+    private func updateNowPlaying() {
+        guard let book else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: chapterTitle.isEmpty ? book.title : "\(book.title) — \(chapterTitle)",
+            MPMediaItemPropertyArtist: book.author,
+            MPMediaItemPropertyAlbumTitle: book.title,
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: (isPlaying && !introActive) ? Double(rate) : 0,
+        ]
+        if let i = book.chapters.firstIndex(where: { $0.id == currentChapter?.id }) {
+            info[MPNowPlayingInfoPropertyChapterNumber] = i
+            info[MPNowPlayingInfoPropertyChapterCount] = book.chapters.count
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
+

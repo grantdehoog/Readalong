@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "voice-lab",
+      "runtimeExecutable": ".venv314/bin/python",
+      "runtimeArgs": ["sampler/server.py"],
+      "port": 8765
+    }
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "duration": 33.75,
+  "segments": [
+    {
+      "index": 1,
+      "title": "Book (1) sentence 1",
+      "start": 0.0,
+      "end": 4.95,
+      "duration": 4.95,
+      "text": "out/east-of-eden/ch1-sentence-sync-qwen17/text/0001-book-1-sentence-1.txt",
+      "audio": "out/east-of-eden/ch1-sentence-sync-qwen17/audio/0001-book-1-sentence-1.wav",
+      "display_text": "Chapter 1\n1\nThe Salinas Valley is in Northern California.\n"
+    },
+    {
+      "index": 2,
+      "title": "Book (1) sentence 2",
+      "start": 4.95,
+      "end": 14.85,
+      "duration": 9.9,
+      "text": "out/east-of-eden/ch1-sentence-sync-qwen17/text/0002-book-1-sentence-2.txt",
+      "audio": "out/east-of-eden/ch1-sentence-sync-qwen17/audio/0002-book-1-sentence-2.wav",
+      "display_text": "It is a long narrow swale between two ranges of\nmountains, and the Salinas River winds and twists up the center until it falls at last into Monterey\nBay.\n"
+    },
+    {
+      "index": 3,
+      "title": "Book (1) sentence 3",
+      "start": 14.85,
+      "end": 19.4,
+      "duration": 4.55,
+      "text": "out/east-of-eden/ch1-sentence-sync-qwen17/text/0003-book-1-sentence-3.txt",
+      "audio": "out/east-of-eden/ch1-sentence-sync-qwen17/audio/0003-book-1-sentence-3.wav",
+      "display_text": "I remember my childhood names for grasses and secret flowers.\n"
+    },
+    {
+      "index": 4,
+      "title": "Book (1) sentence 4",
+      "start": 19.4,
+      "end": 30.9,
+      "duration": 11.5,
+      "text": "out/east-of-eden/ch1-sentence-sync-qwen17/text/0004-book-1-sentence-4.txt",
+      "audio": "out/east-of-eden/ch1-sentence-sync-qwen17/audio/0004-book-1-sentence-4.wav",
+      "display_text": "I remember where a toad may\nlive and what time the birds awaken in the summer\u2014and what trees and seasons smelled like\u2014\nhow people looked and walked and smelled even.\n"
+    },
+    {
+      "index": 5,
+      "title": "Book (1) sentence 5",
+      "start": 30.9,
+      "end": 33.75,
+      "duration": 2.85,
+      "text": "out/east-of-eden/ch1-sentence-sync-qwen17/text/0005-book-1-sentence-5.txt",
+      "audio": "out/east-of-eden/ch1-sentence-sync-qwen17/audio/0005-book-1-sentence-5.wav",
+      "display_text": "The memory of odors is very rich.\n"
+    }
+  ]
+}

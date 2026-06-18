@@ -1,0 +1,40 @@
+# ── macOS ──────────────────────────────────────────────────────────────
+.DS_Store
+*.swp
+
+# ── Python (TTS / readalong pipeline) ──────────────────────────────────
+.venv/
+.venv314/
+.pytest_cache/
+.mypy_cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+
+# ── Build output ───────────────────────────────────────────────────────
+# `build/` matches the Xcode build dir (Readalong/build) and any Python build dir.
+build/
+
+# ── Large generated / model data (never commit) ────────────────────────
+# hf_models is ~48 GB of model weights; out is rendered audiobook output.
+hf_models/
+logs/
+out/
+sampler/uploads/
+
+# ── Xcode / Swift (Readalong tvOS app) ─────────────────────────────────
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+.swiftpm/
+.build/
+*.ipa
+*.dSYM
+*.dSYM.zip
+
+# ── Verification screenshots — throwaway, large (kept out of history) ───
+Readalong/shots/
+Readalong/screenshots/

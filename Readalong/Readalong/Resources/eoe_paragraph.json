@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "duration": 245.76,
+  "segments": [
+    {
+      "index": 1,
+      "title": "Book (1) paragraph 1",
+      "start": 0.0,
+      "end": 122.88,
+      "duration": 122.88,
+      "text": "out/east-of-eden/ch1-paragraph-sync-qwen17/text/0001-book-1-paragraph-1.txt",
+      "audio": "out/east-of-eden/ch1-paragraph-sync-qwen17/audio/0001-book-1-paragraph-1.wav",
+      "display_text": "Chapter 1\n1\nThe Salinas Valley is in Northern California. It is a long narrow swale between two ranges of\nmountains, and the Salinas River winds and twists up the center until it falls at last into Monterey\nBay. I remember my childhood names for grasses and secret flowers. I remember where a toad may\nlive and what time the birds awaken in the summer\u2014and what trees and seasons smelled like\u2014\nhow people looked and walked and smelled even. The memory of odors is very rich. I remember that the Gabilan Mountains to the east of the valley were light gay mountains full of\nsun and loveliness and a kind of invitation, so that you wanted to climb into their warm foothills\nalmost as you want to climb into the lap of a beloved mother. They were beckoning mountains\nwith a brown grass love. The Santa Lucias stood up against the sky to the west and kept the\nvalley from the open sea, and they were dark and brooding\u2014unfriendly and dangerous. I always\nfound in myself a dread of west and a love of east. Where I ever got such an idea I cannot say,\nunless it could be that the morning came over the peaks of the Gabilans and the night drifted back\nfrom the ridges of the Santa Lucias. It may be that the birth and death of the day had some part in\nmy feeling about the two ranges of mountains. From both sides of the valley little streams slipped out of the hill canyons and fell into the bed of\nthe Salinas River. In the winter of wet years the streams ran fullfreshet, and they swelled the\nriver until sometimes it raged and boiled, bank full, and then it was a destroyer. The river tore\nthe edges of the farm lands and washed whole acres down; it toppled barns and houses into itself,\nto go floating and bobbing away.\n"
+    },
+    {
+      "index": 2,
+      "title": "Book (2) paragraph 1",
+      "start": 122.88,
+      "end": 245.76,
+      "duration": 122.88,
+      "text": "out/east-of-eden/ch1-paragraph-sync-qwen17/text/0002-book-2-paragraph-1.txt",
+      "audio": "out/east-of-eden/ch1-paragraph-sync-qwen17/audio/0002-book-2-paragraph-1.wav",
+      "display_text": "It trapped cows and pigs and sheep and drowned them in its\nmuddy brown water and carried them to the sea. Then when the late spring came, the river drew\nin from its edges and the sand banks appeared. And in the summer the river didn\u2019t run at all\nabove ground. Some pools would be left in the deep swirl places under a high bank. The tules and\ngrasses grew back, and willows straightened up with the flood debris in their upper branches. The Salinas was only a part-time river. The summer sun drove it underground. It was not a fine\nriver at all, but it was the only one we had and so we boasted about it\u2014how dangerous it was in a\nwet winter and how dry it was in a dry summer. You can boast about anything if it\u2019s all you have. Maybe the less you have, the more you are required to boast. The floor of the Salinas Valley, between the ranges and below the foothills, is level because this\nvalley used to be the bottom of a hundredmile inlet from the sea. The river mouth at Moss\nLanding was centuries ago the entrance to this long inland water. Once, fifty miles down the\nvalley, my father bored a well. The drill came up first with topsoil and then with gravel and then\nwith white sea sand full of shells and even pieces of whalebone. There were twenty feet of sand\n"
+    }
+  ]
+}

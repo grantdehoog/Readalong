@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Readalong TV Prototype</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Library">
+        <div class="brand">
+          <div class="brand-mark">R</div>
+          <div>
+            <div class="brand-title">Readalong</div>
+            <div class="brand-subtitle">Audiobook reader</div>
+          </div>
+        </div>
+
+        <button class="nav-item active" type="button" data-view="reader">
+          <span class="nav-icon">▤</span>
+          Reader
+        </button>
+        <button class="nav-item" type="button" data-view="library">
+          <span class="nav-icon">▦</span>
+          Library
+        </button>
+        <button class="nav-item" type="button" data-view="import">
+          <span class="nav-icon">＋</span>
+          Import
+        </button>
+
+        <div class="recent-panel">
+          <div class="panel-label">Recently Read</div>
+          <div class="recent-list" id="recentList"></div>
+        </div>
+      </aside>
+
+      <main class="main">
+        <section class="topbar">
+          <div class="book-chip">
+            <img id="topCover" alt="" />
+            <div>
+              <div id="topTitle">East of Eden</div>
+              <div id="topMeta">Qwen3-TTS VoiceDesign</div>
+            </div>
+          </div>
+          <div class="top-actions">
+            <button class="pill-button" id="currentButton" type="button">Now Playing</button>
+            <button class="pill-button primary" data-view="import" type="button">Import Book</button>
+          </div>
+        </section>
+
+        <section class="view reader-view active-view" id="readerView">
+          <div class="reader-stage">
+            <div class="cover-column">
+              <div class="cover-frame">
+                <img id="bookCover" alt="" />
+              </div>
+              <div class="book-detail">
+                <h1 id="bookTitle">East of Eden</h1>
+                <p id="bookAuthor">John Steinbeck</p>
+                <div class="model-tag" id="bookModel">Qwen3-TTS 1.7B VoiceDesign</div>
+              </div>
+            </div>
+
+            <div class="lyrics-panel" aria-label="Synced text">
+              <div class="lyrics-scroll" id="lyricsScroll"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="view library-view" id="libraryView">
+          <div class="section-heading">
+            <h2>Books</h2>
+            <p>Choose a local audiobook package or add another one.</p>
+          </div>
+          <div class="book-grid" id="bookGrid"></div>
+        </section>
+
+        <section class="view import-view" id="importView">
+          <div class="section-heading">
+            <h2>Import</h2>
+            <p>Upload an audio file, a `sync.json`, and an optional cover image.</p>
+          </div>
+          <form class="import-card" id="importForm">
+            <label>
+              <span>Title</span>
+              <input id="titleInput" type="text" value="Untitled Book" />
+            </label>
+            <label>
+              <span>Author</span>
+              <input id="authorInput" type="text" value="Unknown Author" />
+            </label>
+            <label>
+              <span>Model</span>
+              <select id="modelInput"></select>
+            </label>
+            <label>
+              <span>Audio</span>
+              <input id="audioInput" type="file" accept="audio/*" required />
+            </label>
+            <label>
+              <span>Sync JSON</span>
+              <input id="syncInput" type="file" accept="application/json,.json" required />
+            </label>
+            <label>
+              <span>Cover Image</span>
+              <input id="coverInput" type="file" accept="image/*" />
+            </label>
+            <button class="import-submit" type="submit">Add to Library</button>
+          </form>
+        </section>
+      </main>
+
+      <footer class="player">
+        <div class="now-playing">
+          <img id="playerCover" alt="" />
+          <div>
+            <div id="playerTitle">East of Eden</div>
+            <div id="playerLine">Ready</div>
+          </div>
+        </div>
+
+        <div class="transport" aria-label="Playback controls">
+          <div class="scrub-row">
+            <span id="currentTime">0:00</span>
+            <input id="timeline" type="range" min="0" max="1" step="0.01" value="0" />
+            <span id="durationTime">0:00</span>
+          </div>
+          <div class="button-row">
+            <button class="transport-button" id="rewindButton" type="button" aria-label="Back 15 seconds">Back 15s</button>
+            <button class="play-button" id="playButton" type="button" aria-label="Play">▶</button>
+            <button class="transport-button" id="forwardButton" type="button" aria-label="Forward 30 seconds">Forward 30s</button>
+          </div>
+        </div>
+
+        <div class="speed-control">
+          <span>Speed</span>
+          <select id="speedSelect" aria-label="Playback speed">
+            <option value="0.75">0.75x</option>
+            <option value="0.9">0.9x</option>
+            <option value="1" selected>1x</option>
+            <option value="1.15">1.15x</option>
+            <option value="1.3">1.3x</option>
+            <option value="1.5">1.5x</option>
+          </select>
+        </div>
+      </footer>
+    </div>
+
+    <audio id="audio"></audio>
+    <script src="./app.js"></script>
+  </body>
+</html>
