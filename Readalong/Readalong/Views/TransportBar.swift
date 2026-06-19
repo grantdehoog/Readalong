@@ -3,17 +3,29 @@ import SwiftUI
 /// Focusable elements of the Now Reading screen. Owned by `ReaderView` so it can
 /// move focus between the reading text and the transport (e.g. swipe up into text).
 enum ReaderControl: Hashable {
-    case text, expand, bookmark, prevMark, nextMark, back, play, forward, sleep, speed, prevChapter, nextChapter
+    case text, expand, bookmark, bookmarkList, prevMark, nextMark, back, play, forward, sleep, speed, prevChapter, chapter, nextChapter
 }
 
 struct TransportBar: View {
     @Environment(AudioController.self) private var c
     @FocusState.Binding var focus: ReaderControl?
     @State private var sleepIndex = 0
+    @State private var showBookmarks = false
+    @State private var showSpeedPicker = false           // press-and-hold on the speed pill
+    @State private var showSkipBackPicker = false        // press-and-hold on skip-back
+    @State private var showSkipForwardPicker = false     // press-and-hold on skip-forward
 
     let onExpand: () -> Void
 
-    private let sleepOptions: [Int?] = [nil, 5, 10, 15, 30, 45, 60]
+    /// Sleep control cycle: off → minute timers → "End of chapter" → back to off. The minute
+    /// timers set an absolute `sleepAt`; the last step arms the chapter-end pause (Task A).
+    private enum SleepStep: Equatable {
+        case off
+        case minutes(Int)
+        case endOfChapter
+    }
+    private let sleepSteps: [SleepStep] =
+        [.off, .minutes(5), .minutes(10), .minutes(15), .minutes(30), .minutes(45), .minutes(60), .endOfChapter]
 
     var body: some View {
         VStack(spacing: 16) {
@@ -27,6 +39,10 @@ struct TransportBar: View {
         .overlay(alignment: .top) {
             if c.isVolumeOff { volumeOffPill.offset(y: -56) }
         }
+        .sheet(isPresented: $showBookmarks) { BookmarksView() }
+        .sheet(isPresented: $showSpeedPicker) { SpeedPickerView() }
+        .sheet(isPresented: $showSkipBackPicker) { SkipIntervalPicker(forward: false) }
+        .sheet(isPresented: $showSkipForwardPicker) { SkipIntervalPicker(forward: true) }
         .onAppear { if launchArg("immersive") != "1", focus == nil { focus = .play } }
     }
 
@@ -58,51 +74,97 @@ struct TransportBar: View {
     private var controls: some View {
         ZStack {
             HStack(spacing: 26) {
+                // Tap skips; press-and-hold (Siri Remote click-and-hold) opens the interval chooser.
+                // `highPriorityGesture(LongPressGesture)` is the reliable tvOS idiom: a quick Select
+                // never satisfies the long press so it falls through to the button's skip action,
+                // while a held click fires the chooser. (Plain `.onLongPressGesture` can swallow the
+                // short Select on a focusable Button.)
                 CircleButton(system: "gobackward.\(Int(c.skipBack))") { c.seekBackward() }
                     .focused($focus, equals: .back)
+                    .highPriorityGesture(LongPressGesture(minimumDuration: 0.4)
+                        .onEnded { _ in showSkipBackPicker = true })
                 CircleButton(system: c.isPlaying ? "pause.fill" : "play.fill", size: 78, prominent: true) {
                     c.toggle()
                 }.focused($focus, equals: .play)
                 CircleButton(system: "goforward.\(Int(c.skipForward))") { c.seekForward() }
                     .focused($focus, equals: .forward)
+                    .highPriorityGesture(LongPressGesture(minimumDuration: 0.4)
+                        .onEnded { _ in showSkipForwardPicker = true })
             }
 
             HStack(spacing: 0) {
                 HStack(spacing: 16) {
                     IconGlassButton(system: "rectangle.expand.diagonal", label: "Focus") { onExpand() }
                         .focused($focus, equals: .expand)
+                    // The bookmark toggle sits in the MIDDLE; the prev/next-bookmark arrows flank it
+                    // and only appear once at least one bookmark exists. Tap the toggle to add/remove
+                    // a bookmark here; press-and-hold it to open the full bookmarks list (this
+                    // replaces the old separate list button — the menu now lives in the bookmark).
+                    if c.hasBookmarks {
+                        // Grayed out (like the chapter chevrons) when there's no earlier bookmark to jump to.
+                        IconGlassButton(system: "backward.end.fill", enabled: c.hasPrevBookmark) { c.prevBookmark() }
+                            .focused($focus, equals: .prevMark)
+                    }
                     IconGlassButton(system: c.isBookmarkedHere ? "bookmark.fill" : "bookmark",
                                     iconTint: c.isBookmarkedHere ? Brand.accent : nil) { c.toggleBookmark() }
                         .focused($focus, equals: .bookmark)
+                        .highPriorityGesture(LongPressGesture(minimumDuration: 0.4)
+                            .onEnded { _ in if c.hasBookmarks { showBookmarks = true } })
                     if c.hasBookmarks {
-                        IconGlassButton(system: "backward.end.fill") { c.prevBookmark() }
-                            .focused($focus, equals: .prevMark)
-                        IconGlassButton(system: "forward.end.fill") { c.nextBookmark() }
+                        // Grayed out when there's no later bookmark to skip to (no wrap-around).
+                        IconGlassButton(system: "forward.end.fill", enabled: c.hasNextBookmark) { c.nextBookmark() }
                             .focused($focus, equals: .nextMark)
                     }
                 }
                 Spacer(minLength: 24)
                 HStack(spacing: 16) {
-                    IconGlassButton(system: "moon.zzz.fill", label: sleepLabel,
+                    IconGlassButton(system: sleepIcon, label: sleepLabel,
                                     dimLabel: true,
-                                    iconTint: c.sleepRemaining != nil ? Brand.accent : nil) { cycleSleep() }
+                                    iconTint: c.isSleepArmed ? Brand.accent : nil) { cycleSleep() }
                         .focused($focus, equals: .sleep)
+                    // Tap cycles presets; press-and-hold opens the granular (0.05-step) picker.
+                    // The rate is dynamic data (e.g. "1.5×") — interpolated so it renders verbatim.
                     IconGlassButton(system: "speedometer",
-                                    label: String(format: "%g×", Double(c.rate))) { c.cycleSpeed() }
+                                    label: "\(String(format: "%g×", Double(c.rate)))") { c.cycleSpeed() }
                         .focused($focus, equals: .speed)
+                        .highPriorityGesture(LongPressGesture(minimumDuration: 0.4)
+                            .onEnded { _ in showSpeedPicker = true })
                 }
             }
         }
     }
 
-    private var sleepLabel: String {
-        if let r = c.sleepRemaining { return formatTime(r) }
+    // Label tells the mode apart: the live countdown for a minute timer, "Chapter" when armed
+    // to stop at the chapter end, and "Sleep" when off. (Hidden until focused via `dimLabel`.)
+    // "Chapter"/"Sleep" are static keys that localize; the countdown is dynamic time (no lookup).
+    private var sleepLabel: LocalizedStringKey {
+        if c.sleepIsEndOfChapter { return "Chapter" }
+        if let r = c.sleepRemaining { return "\(formatTime(r))" }
         return "Sleep"
     }
 
+    // Distinct glyph for the end-of-chapter mode so it's recognizable at a glance even before
+    // the label reveals on focus.
+    private var sleepIcon: String {
+        c.sleepIsEndOfChapter ? "moon.stars.fill" : "moon.zzz.fill"
+    }
+
+    /// Advance to the next sleep step (off → minute timers → end-of-chapter → off), applying it
+    /// to the controller. Kept in sync with the controller so the label always reflects reality.
+    ///
+    /// The controller clears sleep on its own when a minute timer expires or an end-of-chapter
+    /// pause fires (both are one-shot). If that happened since our last press, our local cycle
+    /// position is stale — so when the controller reports nothing armed, snap back to "off"
+    /// first. That way the next press always resumes the cycle at the first timer instead of
+    /// skipping ahead (or re-confirming "off") from a phantom position.
     private func cycleSleep() {
-        sleepIndex = (sleepIndex + 1) % sleepOptions.count
-        c.setSleep(minutes: sleepOptions[sleepIndex])
+        if !c.isSleepArmed { sleepIndex = 0 }
+        sleepIndex = (sleepIndex + 1) % sleepSteps.count
+        switch sleepSteps[sleepIndex] {
+        case .off:           c.clearSleep()
+        case .minutes(let m): c.setSleep(minutes: m)
+        case .endOfChapter:  c.setSleepEndOfChapter()
+        }
     }
 }
 

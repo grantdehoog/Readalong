@@ -29,3 +29,9 @@ readalong = "readalong.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+# Make the src/ layout importable in tests without requiring an editable install, so
+# `pytest` works from a clean checkout (matches how CI / the venv314 runs the suite).
+pythonpath = ["src"]
+testpaths = ["tests"]

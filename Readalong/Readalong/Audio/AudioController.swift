@@ -14,6 +14,10 @@ final class AudioController {
     var skipBack: Double = 15
     var skipForward: Double = 30
     var sleepAt: Date?
+    /// "Sleep at end of chapter" mode: when set, the current chapter does NOT auto-advance —
+    /// playback pauses when it finishes and the flag clears (a one-shot sleep). Mutually
+    /// exclusive with the minute-based `sleepAt` timer; setting either clears the other.
+    private(set) var sleepAtChapterEnd = false
 
     private var player: AVAudioPlayer?
     private var timer: Timer?
@@ -28,7 +32,9 @@ final class AudioController {
     private var sharedAudio = false
 
     /// How long the synthetic chapter-intro line is held before the spoken audio starts.
-    let introDuration: Double = 3
+    /// Kept short (latency fix): the hold only ever runs on AUTO-advance between chapters,
+    /// never on an explicit play press, and any transport input cancels it immediately.
+    let introDuration: Double = 0.8
     /// True while the chapter-intro line is showing and audio is paused at the chapter
     /// start. Drives the highlight/caret on the synthetic intro line (see `activeIndex`).
     private(set) var introActive = false
@@ -56,6 +62,81 @@ final class AudioController {
     let maxRate: Float = 3.0
     let rateStep: Float = 0.05
 
+    /// True once the shared `AVAudioSession` has been configured + activated. Latency fix:
+    /// we activate the session ONCE up front (and keep it active) instead of re-activating on
+    /// every chapter load, so the first `play()` of a session doesn't stall on session setup.
+    /// Set optimistically when activation is *dispatched* (off-main) so we never schedule it twice.
+    private var sessionActivated = false
+
+    /// Serial background queue for `AVAudioSession` activation. Apple warns that activating the
+    /// session on the main thread "can lead to UI unresponsiveness"; the user saw the screen freeze
+    /// when auditioning a voice. `AVAudioSession` is thread-safe, so we hop the (potentially
+    /// blocking) `setActive`/category calls here while the player itself stays on the main actor.
+    private let sessionQueue = DispatchQueue(label: "com.readalong.audiosession")
+
+    init() {
+        // Restore the user's saved playback preferences (speed + skip intervals) so the choices
+        // made via the transport's long-press pickers / Settings persist across launches. Clamp the
+        // rate to the allowed range in case an out-of-range value was ever written.
+        rate = min(maxRate, max(minRate, PlaybackPrefsStore.rate(default: rate)))
+        skipBack = PlaybackPrefsStore.skipBack(default: skipBack)
+        skipForward = PlaybackPrefsStore.skipForward(default: skipForward)
+        // Latency fix: bring the audio session up immediately when the controller is created
+        // (RootView builds it at launch) so the route is hot before the user ever presses play.
+        configureSession()
+        // Pull + merge the user's iCloud progress/bookmarks into the local store BEFORE the app
+        // reads the resume position (RootView constructs the controller first, then calls
+        // ProgressStore.lastResume). Safe + no-op when iCloud is unavailable. Also starts
+        // observing external changes so edits from other devices arrive live (see CloudSync).
+        CloudSync.shared.start()
+        // When iCloud merges in a change from another device (or a Restore happens), reload the
+        // current book's bookmarks so the scrubber ticks / reader highlights stay in sync live.
+        NotificationCenter.default.addObserver(
+            forName: .readalongDataRestored, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.reloadBookmarksFromStore() }
+        }
+        // The session is now activated ONCE (latency fix) instead of per-load, so we must handle
+        // interruptions (Siri / alarms / another app grabbing audio) ourselves: tvOS deactivates
+        // the session on `.began` and we re-activate on `.ended` (and resume if the system says so).
+        // Without this, after an interruption `play()` would silently fail and audio would stay dead.
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            Task { @MainActor in self?.handleInterruption(note) }
+        }
+    }
+
+    /// React to an `AVAudioSession` interruption. On `.began` the system has already paused us, so
+    /// reflect that in the UI. On `.ended` re-activate the (once-activated) session and resume
+    /// playback when the interruption options include `.shouldResume` and we were playing.
+    private func handleInterruption(_ note: Notification) {
+        guard let info = note.userInfo,
+              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch type {
+        case .began:
+            // System paused our audio; keep our state consistent (don't auto-resume on .ended
+            // unless told to). Mirror a normal pause so the transport reflects reality.
+            if isPlaying { pause() }
+        case .ended:
+            // Re-activate the session (it was deactivated during the interruption) OFF the main
+            // thread so re-activation can't freeze the UI. Bypass the once-guard so this genuinely
+            // re-activates; the resume below doesn't depend on the activation having completed.
+            sessionQueue.async { try? AVAudioSession.sharedInstance().setActive(true) }
+            if let optsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt,
+               AVAudioSession.InterruptionOptions(rawValue: optsRaw).contains(.shouldResume) {
+                play()
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    /// Re-read the current book's bookmarks from `BookmarkStore` (after an iCloud merge / Restore).
+    private func reloadBookmarksFromStore() {
+        guard let book else { return }
+        bookmarks = BookmarkStore.list(for: book.id)
+    }
+
     var currentChapter: Chapter? {
         guard let book, book.chapters.indices.contains(chapterIndex) else { return nil }
         return book.chapters[chapterIndex]
@@ -78,6 +159,10 @@ final class AudioController {
     var hasPrevChapter: Bool { chapterIndex > 0 }
 
     var sleepRemaining: Double? { sleepAt.map { max(0, $0.timeIntervalSinceNow) } }
+    /// True while end-of-chapter sleep is armed (drives the transport's "Chapter" label/tint).
+    var sleepIsEndOfChapter: Bool { sleepAtChapterEnd }
+    /// True when any sleep mode (minute timer OR end-of-chapter) is active — for accent tinting.
+    var isSleepArmed: Bool { sleepAt != nil || sleepAtChapterEnd }
 
     /// Displayed active line. While the intro is holding, that's the synthetic intro
     /// line at displayed index 0; otherwise it's the real segment shifted by +1 to
@@ -132,7 +217,11 @@ final class AudioController {
         loadChapter(idx, autoplay: autoplay, startAt: startAt)
     }
 
-    func loadChapter(_ idx: Int, autoplay: Bool = false, startAt: Double = 0) {
+    /// Load a chapter. `auto` marks an AUTOMATIC advance (the previous chapter just finished):
+    /// only then do we run the synthetic chapter-intro hold before the spoken audio. Explicit
+    /// user navigation (chapter chevrons, the chapter list, bookmarks, resume-on-launch) passes
+    /// `auto: false` so playback starts immediately with no intro pause (latency fix).
+    func loadChapter(_ idx: Int, autoplay: Bool = false, startAt: Double = 0, auto: Bool = false) {
         guard let book, book.chapters.indices.contains(idx) else { return }
         stopTimer(); cancelIntro()
         chapterIndex = idx
@@ -163,12 +252,12 @@ final class AudioController {
             player?.stop(); player = nil; loadedURL = nil; virtual = true
         }
         updateNowPlaying()
-        // A freshly-begun chapter (start of the chapter) gets the spoken intro pause;
-        // resuming mid-chapter just plays from the saved spot. The screenshot harness
-        // (deep-link launch args) skips the hold so deterministic shots aren't gated on it.
+        // The brief chapter-intro hold runs ONLY on automatic advance into a fresh chapter
+        // (`auto`); explicit play/navigation starts the audio immediately. The screenshot
+        // harness (deep-link launch args) also skips the hold so shots aren't gated on it.
         if autoplay {
             let scripted = launchArg("playing") != nil || launchArg("time") != nil
-            if currentTime <= 0.01 && !scripted { playFromChapterStart() } else { play() }
+            if auto && currentTime <= 0.01 && !scripted { playFromChapterStart() } else { play() }
         }
     }
 
@@ -181,6 +270,20 @@ final class AudioController {
 
     func nextChapter() { if hasNextChapter { loadChapter(chapterIndex + 1, autoplay: isPlaying); saveProgress() } }
     func prevChapter() { if hasPrevChapter { loadChapter(chapterIndex - 1, autoplay: isPlaying); saveProgress() } }
+
+    /// Jump straight to a chapter by index (used by the all-chapters list). Explicit user
+    /// navigation, so it starts immediately (no intro hold) and keeps the current play/pause
+    /// state. No-op if the index is out of range or it's already the current chapter.
+    func jumpToChapter(_ idx: Int) {
+        guard let book, book.chapters.indices.contains(idx), idx != chapterIndex else { return }
+        loadChapter(idx, autoplay: isPlaying)
+        saveProgress()
+    }
+
+    /// Number of bookmarks in a given chapter (for the all-chapters list).
+    func bookmarkCount(forChapter idx: Int) -> Int {
+        bookmarks.reduce(0) { $0 + ($1.chapter == idx ? 1 : 0) }
+    }
 
     // MARK: transport
 
@@ -243,7 +346,30 @@ final class AudioController {
         isPlaying = false; player?.pause(); stopTimer(); saveProgress()
         updateNowPlaying()
     }
-    func toggle() { isPlaying ? pause() : play() }
+    /// A press during the brief intro hold skips it and starts the spoken audio immediately
+    /// (the hold is meant to be interruptible); otherwise normal play/pause toggle.
+    func toggle() {
+        if introActive { play(); return }
+        isPlaying ? pause() : play()
+    }
+
+    /// Preset skip-interval choices offered by the transport's press-and-hold chooser.
+    let skipIntervals: [Double] = [10, 15, 30, 45, 60]
+
+    /// Set the skip-back interval (drives the button glyph + the system skip-back command).
+    /// Persisted (so it survives relaunch) and kept in sync with the Now Playing / remote
+    /// skip interval.
+    func setSkipBack(_ seconds: Double) {
+        skipBack = seconds
+        PlaybackPrefsStore.setSkipBack(seconds)   // persist so it survives relaunch
+        MPRemoteCommandCenter.shared().skipBackwardCommand.preferredIntervals = [NSNumber(value: seconds)]
+    }
+    /// Set the skip-forward interval (drives the button glyph + the system skip-forward command).
+    func setSkipForward(_ seconds: Double) {
+        skipForward = seconds
+        PlaybackPrefsStore.setSkipForward(seconds)   // persist so it survives relaunch
+        MPRemoteCommandCenter.shared().skipForwardCommand.preferredIntervals = [NSNumber(value: seconds)]
+    }
 
     func seekRelative(_ delta: Double) { seek(to: currentTime + delta) }
     /// Skip back, then snap to the start of the line we landed in so reading resumes
@@ -278,10 +404,12 @@ final class AudioController {
         updateNowPlaying()
     }
 
-    /// Set the rate, snapped to the 0.05 grid and clamped to the allowed range.
+    /// Set the rate, snapped to the 0.05 grid and clamped to the allowed range. Persisted so the
+    /// chosen narration speed survives relaunch.
     func setRate(_ r: Float) {
         let snapped = (r / rateStep).rounded() * rateStep
         rate = min(maxRate, max(minRate, snapped))
+        PlaybackPrefsStore.setRate(rate)
         if !virtual, isPlaying, !introActive { player?.rate = rate }
         updateNowPlaying()
     }
@@ -295,8 +423,22 @@ final class AudioController {
     // MARK: sleep timer
 
     func setSleep(minutes: Int?) {
+        sleepAtChapterEnd = false        // minute timer and end-of-chapter are mutually exclusive
         if let minutes { sleepAt = Date().addingTimeInterval(Double(minutes) * 60) }
         else { sleepAt = nil }
+    }
+
+    /// Arm "sleep at end of chapter": let the current chapter finish, then pause (don't
+    /// auto-advance). Clears any running minute timer so only one sleep mode is active.
+    func setSleepEndOfChapter() {
+        sleepAt = nil
+        sleepAtChapterEnd = true
+    }
+
+    /// Turn off every sleep mode (minute timer + end-of-chapter).
+    func clearSleep() {
+        sleepAt = nil
+        sleepAtChapterEnd = false
     }
 
     // MARK: bookmarks
@@ -343,6 +485,25 @@ final class AudioController {
         return max(0, min(segs.count - 1, lo - 1))
     }
 
+    /// Toggle a bookmark on a specific DISPLAY line (an index into `lines`, which has the
+    /// synthetic intro line prepended at 0). Resolves the line to its real segment's
+    /// chapter-relative start time, then adds/removes a bookmark there — same add/remove logic
+    /// as `toggleBookmark()`. Used by Focus mode's press-and-hold on the focused line.
+    func toggleBookmarkAtLine(_ displayIndex: Int) {
+        guard let book else { return }
+        // Map display index → real (audio) segment index by removing the intro-line offset.
+        let offset = max(0, lines.count - audioSegments.count)   // +1 for the prepended intro line
+        let realIdx = displayIndex - offset
+        // Land any line before the first real segment (e.g. the intro line) on the chapter start.
+        let t = audioSegments.indices.contains(realIdx) ? audioSegments[realIdx].start : 0
+        if bookmarks.contains(where: { $0.chapter == chapterIndex && abs($0.time - t) < 1.0 }) {
+            BookmarkStore.remove(bookId: book.id, chapter: chapterIndex, time: t)
+        } else {
+            BookmarkStore.add(bookId: book.id, chapter: chapterIndex, time: t)
+        }
+        bookmarks = BookmarkStore.list(for: book.id)
+    }
+
     /// Add a bookmark at the current spot, or remove the one we're sitting on.
     func toggleBookmark() {
         guard let book else { return }
@@ -356,6 +517,43 @@ final class AudioController {
 
     func nextBookmark() { jumpBookmark(forward: true) }
     func prevBookmark() { jumpBookmark(forward: false) }
+
+    /// Is there a bookmark AFTER the current spot, in reading order (no wrap)? Grays the
+    /// next-bookmark button when you're at the last one — same as the next-chapter chevron.
+    var hasNextBookmark: Bool {
+        bookmarks.contains { $0.chapter > chapterIndex
+            || ($0.chapter == chapterIndex && $0.time > currentTime + 0.6) }
+    }
+    /// Is there a bookmark BEFORE the current spot (no wrap)? Grays the previous-bookmark button.
+    var hasPrevBookmark: Bool {
+        bookmarks.contains { $0.chapter < chapterIndex
+            || ($0.chapter == chapterIndex && $0.time < currentTime - 0.6) }
+    }
+
+    /// Title of the chapter a bookmark lives in (for the bookmarks list); falls back to a
+    /// generated "Chapter N" when the chapter index is out of range or unnamed.
+    func chapterTitle(forChapter idx: Int) -> String {
+        guard let book, book.chapters.indices.contains(idx) else { return "Chapter \(idx + 1)" }
+        let t = book.chapters[idx].title.trimmingCharacters(in: .whitespaces)
+        return t.isEmpty ? "Chapter \(idx + 1)" : t
+    }
+
+    /// Jump straight to a specific bookmark (used by the bookmarks list). Loads the bookmark's
+    /// chapter if it differs from the current one, otherwise just seeks.
+    func jump(to bookmark: BookmarkStore.Bookmark) {
+        if bookmark.chapter != chapterIndex {
+            loadChapter(bookmark.chapter, autoplay: isPlaying, startAt: bookmark.time)
+        } else {
+            seek(to: bookmark.time)
+        }
+    }
+
+    /// Delete a specific bookmark (used by the bookmarks list), then refresh the in-memory list.
+    func removeBookmark(_ bookmark: BookmarkStore.Bookmark) {
+        guard let book else { return }
+        BookmarkStore.remove(bookId: book.id, chapter: bookmark.chapter, time: bookmark.time)
+        bookmarks = BookmarkStore.list(for: book.id)
+    }
 
     /// Jump to the next/previous bookmark in reading order, wrapping around the ends.
     private func jumpBookmark(forward: Bool) {
@@ -424,21 +622,39 @@ final class AudioController {
     }
 
     private func advanceOrStop() {
-        if hasNextChapter { loadChapter(chapterIndex + 1, autoplay: true) }
+        // End-of-chapter sleep: the chapter just finished, so stop here instead of rolling
+        // into the next one. It's a one-shot — clear the flag so the next play is normal.
+        // (Pin currentTime to the end so the scrubber reads as completed, like a natural stop.)
+        if sleepAtChapterEnd {
+            sleepAtChapterEnd = false
+            currentTime = duration
+            pause()
+            return
+        }
+        if hasNextChapter { loadChapter(chapterIndex + 1, autoplay: true, auto: true) }   // auto-advance → brief intro hold
         else { currentTime = duration; pause() }
     }
 
+    /// Configure + activate the shared audio session ONCE (latency fix), OFF the main thread so the
+    /// UI never blocks on it (Apple: activating on the main thread "can lead to UI unresponsiveness").
+    /// Setting the category + activating the session both hop to `sessionQueue`; we flip
+    /// `sessionActivated` synchronously on dispatch so it's only ever scheduled once and never re-run
+    /// on chapter loads. Keeping the session hot means the first `play()` starts immediately.
     private func configureSession() {
-        let s = AVAudioSession.sharedInstance()
-        try? s.setCategory(.playback, mode: .spokenAudio)
-        try? s.setActive(true)
+        guard !sessionActivated else { return }
+        sessionActivated = true
+        sessionQueue.async {
+            let s = AVAudioSession.sharedInstance()
+            try? s.setCategory(.playback, mode: .spokenAudio)
+            try? s.setActive(true)
+        }
     }
 
     /// Start watching the system output volume (once) so the UI can warn when it's muted.
     private func observeVolumeIfNeeded() {
         guard volumeObservation == nil else { return }
         let s = AVAudioSession.sharedInstance()
-        try? s.setActive(true)
+        configureSession()          // ensure the session is up (no-op if already activated)
         outputVolume = s.outputVolume
         volumeObservation = s.observe(\.outputVolume, options: [.new]) { [weak self] session, _ in
             let v = session.outputVolume

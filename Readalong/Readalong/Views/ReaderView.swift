@@ -33,7 +33,8 @@ struct ReaderView: View {
         // gone entirely while reading — you can't drift up into it. Back exits it (issues #1/#2).
         .fullScreenCover(isPresented: $immersive) {
             FocusModeView(cursor: $cursor, browsing: $browsing,
-                          fontScale: settings.fontScale, onExit: exitFocusMode)
+                          fontScale: settings.fontScale, fontFamily: settings.readingFont,
+                          onExit: exitFocusMode)
         }
         .onAppear {
             if launchArg("immersive") == "1" {
@@ -78,7 +79,8 @@ struct ReaderView: View {
     // background) so Select fires in ONE press and up/down are captured for line scroll.
     private var textPanel: some View {
         Button(action: handleTextSelect) {
-            ReadingPanel(immersive: false, fontScale: settings.fontScale, highlightIndex: highlightIndex)
+            ReadingPanel(immersive: false, fontScale: settings.fontScale,
+                         fontFamily: settings.readingFont, highlightIndex: highlightIndex)
         }
         .buttonStyle(ReadingPanelStyle(hint: { AnyView(sameSizeHint) }))
         .focusEffectDisabled()           // belt-and-suspenders: kill any residual focus halo
@@ -147,6 +149,7 @@ private struct FocusModeView: View {
     @Binding var cursor: Int
     @Binding var browsing: Bool
     let fontScale: Double
+    var fontFamily: ReadingFont = .system
     let onExit: () -> Void
     @FocusState private var focused: Bool
 
@@ -154,7 +157,8 @@ private struct FocusModeView: View {
         ZStack {
             BackgroundBlooms(dimmed: true)
             Button(action: jump) {
-                ReadingPanel(immersive: true, fontScale: fontScale, highlightIndex: cursor)
+                ReadingPanel(immersive: true, fontScale: fontScale,
+                             fontFamily: fontFamily, highlightIndex: cursor)
             }
             .buttonStyle(ReadingPanelStyle(immersive: true, hint: { AnyView(EmptyView()) }))
             .focusEffectDisabled()
@@ -167,6 +171,12 @@ private struct FocusModeView: View {
                 default: break
                 }
             }
+            // Click-and-hold the focused line toggles a bookmark on it. Select (short press) still
+            // jumps playback to the line; the bookmarked-line box highlight is the confirmation.
+            // `highPriorityGesture(LongPressGesture)` is the reliable tvOS idiom — a short Select
+            // doesn't satisfy the long press, so it still reaches the button's `jump` action.
+            .highPriorityGesture(LongPressGesture(minimumDuration: 0.4)
+                .onEnded { _ in c.toggleBookmarkAtLine(cursor) })
             .onPlayPauseCommand { c.toggle() }
             .padding(.horizontal, 120).padding(.top, 24).padding(.bottom, 40)
             .overlay(alignment: .top) { hint }
@@ -181,6 +191,7 @@ private struct FocusModeView: View {
         HStack(spacing: 22) {
             Label("Scroll", systemImage: "arrow.up.arrow.down")
             Label("Jump to line", systemImage: "play.circle")
+            Label("Hold: bookmark", systemImage: "bookmark")
             Label("Back to exit", systemImage: "arrow.left")
         }
         .font(.system(size: 20, weight: .semibold))
@@ -239,6 +250,7 @@ private struct CoverColumn: View {
     let book: Book
     let compact: Bool
     @FocusState.Binding var focus: ReaderControl?
+    @State private var showChapterList = false
 
     private var coverWidth: CGFloat { compact ? 214 : 270 }
     private var columnWidth: CGFloat { compact ? 252 : 310 }
@@ -252,7 +264,8 @@ private struct CoverColumn: View {
             // isn't duplicated on generated covers (issue #7). The Readalong wordmark sits
             // above the cover rather than printed on it (issue #4).
             VStack(alignment: .leading, spacing: compact ? 6 : 8) {
-                ReadalongTag(size: 16)
+                // Prominent wordmark topping the reading-screen artwork (issue #4).
+                ReadalongTag(size: compact ? 22 : 26)
                 CoverView(book: book, width: coverWidth, showTitleOverlay: false)
             }
             VStack(alignment: .leading, spacing: compact ? 4 : 6) {
@@ -269,6 +282,7 @@ private struct CoverColumn: View {
             }
         }
         .frame(width: columnWidth, alignment: .leading)
+        .sheet(isPresented: $showChapterList) { ChapterListView() }
     }
 
     // Prev/next chevrons flank a glass capsule that names the current chapter (no icon —
@@ -276,35 +290,68 @@ private struct CoverColumn: View {
     // focus chain so they reliably take focus and fire from chapter 1 onward.
     private var chapterNav: some View {
         HStack(spacing: compact ? 10 : 14) {
-            IconGlassButton(system: "chevron.left") { c.prevChapter() }
-                .disabled(!c.hasPrevChapter)
+            // `enabled:` grays the chevron at the ends (IconGlassButton dims like CircleButton now).
+            IconGlassButton(system: "chevron.left", enabled: c.hasPrevChapter) { c.prevChapter() }
                 .focused($focus, equals: .prevChapter)
-            ChapterPill(title: c.chapterTitle, compact: compact)
+            // The chapter pill is now focusable: Select OR press-and-hold opens the full
+            // all-chapters list. (A non-focusable view can't receive Siri Remote input on tvOS,
+            // so the pill itself must be focusable for the long-press to fire.)
+            ChapterPill(title: c.chapterTitle, compact: compact) { showChapterList = true }
+                .focused($focus, equals: .chapter)
                 .frame(maxWidth: compact ? 150 : 196)
-            IconGlassButton(system: "chevron.right") { c.nextChapter() }
-                .disabled(!c.hasNextChapter)
+            IconGlassButton(system: "chevron.right", enabled: c.hasNextChapter) { c.nextChapter() }
                 .focused($focus, equals: .nextChapter)
         }
     }
 }
 
-/// Non-interactive glass capsule naming the current chapter — same glass-pill look as the
-/// transport's Focus/speed buttons, but text only (no icon).
+/// Glass capsule naming the current chapter — same glass-pill look as the transport's
+/// Focus/speed buttons, text only (no icon). Now focusable: Select OR press-and-hold opens
+/// the all-chapters list (`onOpen`). A custom ButtonStyle keeps single-press Select and our
+/// own accent focus ring (no bright system focus card), matching the reader's other buttons.
 private struct ChapterPill: View {
-    @Environment(\.colorScheme) private var scheme
     let title: String
     let compact: Bool
+    let onOpen: () -> Void
 
     var body: some View {
-        Text(title)
-            .font(.system(size: compact ? 18 : 20, weight: .semibold))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-            .padding(.horizontal, compact ? 18 : 22)
-            .frame(height: compact ? 56 : 64)
-            .frame(maxWidth: .infinity)
-            .background(scheme.controlFill, in: .capsule)
+        Button(action: onOpen) { Color.clear }
+            .buttonStyle(ChapterPillStyle(title: title, compact: compact))
+            // Siri Remote click-and-hold also opens the list (in addition to a normal Select).
+            // `highPriorityGesture(LongPressGesture)` so the short Select still reaches the button.
+            .highPriorityGesture(LongPressGesture(minimumDuration: 0.35).onEnded { _ in onOpen() })
             .accessibilityLabel("Chapter: \(title)")
+            .accessibilityHint("Opens the chapter list")
+    }
+}
+
+private struct ChapterPillStyle: ButtonStyle {
+    let title: String
+    let compact: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        Content(title: title, compact: compact, pressed: configuration.isPressed)
+    }
+    private struct Content: View {
+        @Environment(\.colorScheme) private var scheme
+        @Environment(\.isFocused) private var focused
+        let title: String
+        let compact: Bool
+        let pressed: Bool
+        var body: some View {
+            Text(title)
+                .font(.system(size: compact ? 18 : 20, weight: .semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .padding(.horizontal, compact ? 18 : 22)
+                .frame(height: compact ? 56 : 64)
+                .frame(maxWidth: .infinity)
+                .background(scheme.controlFill, in: .capsule)
+                .overlay(Capsule().strokeBorder(Brand.accent.opacity(focused ? 1 : 0), lineWidth: 4))
+                .scaleEffect(pressed ? 1.04 : (focused ? 1.1 : 1))
+                .shadow(color: .black.opacity(focused ? 0.4 : 0), radius: focused ? 20 : 0, y: 6)
+                .animation(Layout.focusSpring, value: focused)
+                .animation(.easeOut(duration: 0.12), value: pressed)
+        }
     }
 }
 
@@ -315,6 +362,7 @@ private struct ReadingPanel: View {
     @Environment(\.colorScheme) private var scheme
     let immersive: Bool
     let fontScale: Double
+    var fontFamily: ReadingFont = .system
     let highlightIndex: Int
 
     var body: some View {
@@ -327,7 +375,8 @@ private struct ReadingPanel: View {
                                   active: seg.index == highlightIndex,
                                   near: abs(seg.index - highlightIndex) == 1,
                                   bookmarked: marked.contains(seg.index),
-                                  immersive: immersive, fontScale: fontScale)
+                                  immersive: immersive, fontScale: fontScale,
+                                  fontFamily: fontFamily)
                             .id(seg.index)
                     }
                 }
@@ -363,6 +412,7 @@ private struct LyricLine: View {
     var bookmarked: Bool = false
     let immersive: Bool
     let fontScale: Double
+    var fontFamily: ReadingFont = .system
 
     // Constant size for ALL lines so the active line never shifts the layout.
     private var size: CGFloat { (immersive ? 50 : 44) * fontScale }
@@ -372,7 +422,8 @@ private struct LyricLine: View {
 
     var body: some View {
         Text(text)
-            .font(.system(size: size, weight: .semibold))   // constant weight → no reflow
+            // Same size/weight/lineSpacing across faces so switching never reflows the layout.
+            .font(readingFont(fontFamily, size: size, weight: .semibold))   // constant weight → no reflow
             .foregroundStyle(style)
             .lineSpacing(7)
             .padding(.leading, 26)

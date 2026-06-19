@@ -25,6 +25,15 @@ class LlmConfig:
     timeout: int = 180
     think: bool = False
     max_tokens: int = 2048
+    # Optional bearer token for hosted OpenAI-compatible endpoints (e.g. DashScope
+    # compatible-mode). Local mlx_lm/ollama servers need no auth, so this stays empty
+    # for the local path and only adds an Authorization header when set.
+    api_key: str = ""
+
+
+def _auth_headers(config: LlmConfig) -> dict[str, str] | None:
+    """Bearer auth header for hosted LLM endpoints, or None for keyless local servers."""
+    return {"Authorization": f"Bearer {config.api_key}"} if config.api_key else None
 
 
 def _chat_extras(config: LlmConfig) -> dict:
@@ -237,7 +246,7 @@ def _openai_chat(text: str, style: str, tags_allowed: bool, config: LlmConfig) -
         ],
         **_chat_extras(config),
     }
-    response = requests.post(config.url, json=payload, timeout=config.timeout)
+    response = requests.post(config.url, json=payload, headers=_auth_headers(config), timeout=config.timeout)
     return _parse_openai_response(response)
 
 
@@ -253,7 +262,7 @@ def _openai_messages(messages: list[dict[str, str]], config: LlmConfig) -> str:
         "messages": messages,
         **_chat_extras(config),
     }
-    response = requests.post(config.url, json=payload, timeout=config.timeout)
+    response = requests.post(config.url, json=payload, headers=_auth_headers(config), timeout=config.timeout)
     return _parse_openai_response(response)
 
 
@@ -269,7 +278,7 @@ def _openai_completion(prompt: str, config: LlmConfig) -> str:
         "prompt": prompt,
         "max_tokens": config.max_tokens,
     }
-    response = requests.post(config.url, json=payload, timeout=config.timeout)
+    response = requests.post(config.url, json=payload, headers=_auth_headers(config), timeout=config.timeout)
     response.raise_for_status()
     data = response.json()
     try:

@@ -97,9 +97,35 @@ enum Catalog {
     ]
 
     static let bundled: [Book] = {
+        // The two bundled demo clips. Every bundled book reuses these so the whole catalog is
+        // playable offline with no extra audio assets — they exist mainly so the library's
+        // sort/reorder can actually be exercised with more than one title.
         let s1 = SyncLoader.bundled("eoe_sentence")
         let s2 = SyncLoader.bundled("eoe_paragraph")
 
+        /// Build a playable sample book that shares the demo audio. Each gets a distinct id/title/
+        /// author and accent pair so its generated cover and alphabetical position are obviously
+        /// different; the chapter titles stay generic ("Sample · …") to signal it's demo content.
+        func sample(_ id: String, _ title: String, _ author: String,
+                    model: String, voice: String,
+                    accent: UInt32, accent2: UInt32, coverAsset: String? = nil) -> Book {
+            Book(
+                id: id, title: title, author: author,
+                model: model, voice: voice,
+                coverAsset: coverAsset, coverURL: nil,
+                accentHex: accent, accent2Hex: accent2,
+                chapters: [
+                    Chapter(id: "\(id)-c1", title: "Sample · Part One",
+                            audioResource: "eoe_sentence", audioURL: nil,
+                            segments: s1.segments, duration: s1.duration),
+                    Chapter(id: "\(id)-c2", title: "Sample · Part Two",
+                            audioResource: "eoe_paragraph", audioURL: nil,
+                            segments: s2.segments, duration: s2.duration),
+                ])
+        }
+
+        // East of Eden keeps its real bundled cover art; the rest fall back to generated gradient
+        // covers, which is exactly why each carries a distinct accent pair (so they look unique).
         let eoe = Book(
             id: "eoe", title: "East of Eden", author: "John Steinbeck",
             model: "Qwen3-TTS 1.7B VoiceDesign", voice: "Warm mature literary narrator",
@@ -114,6 +140,28 @@ enum Catalog {
                         segments: s2.segments, duration: s2.duration),
             ])
 
-        return [eoe]
+        // Public-domain classics so A→Z vs Z→A reorders visibly. Distinct accents → distinct covers.
+        let samples = [
+            sample("sample-alice", "Alice's Adventures in Wonderland", "Lewis Carroll",
+                   model: "Kokoro 82M", voice: "Bright playful storyteller",
+                   accent: 0xFF8FB1, accent2: 0xFFD27A),
+            sample("sample-frankenstein", "Frankenstein", "Mary Shelley",
+                   model: "Higgs Audio v3 TTS 4B", voice: "Brooding gothic narrator",
+                   accent: 0x7FE3B0, accent2: 0x3FA6FF),
+            sample("sample-moby", "Moby-Dick", "Herman Melville",
+                   model: "Qwen3-TTS 0.6B Base", voice: "Weathered seafaring baritone",
+                   accent: 0x4FC3E8, accent2: 0x9C8CFF),
+            sample("sample-pride", "Pride and Prejudice", "Jane Austen",
+                   model: "Qwen3-TTS 1.7B VoiceDesign", voice: "Crisp witty Regency narrator",
+                   accent: 0xC79BFF, accent2: 0xFF9FD0),
+            sample("sample-odyssey", "The Odyssey", "Homer",
+                   model: "Qwen3.5 4B MLX", voice: "Epic resonant bard",
+                   accent: 0xFFC24B, accent2: 0xFF7A59),
+            sample("sample-treasure", "Treasure Island", "Robert Louis Stevenson",
+                   model: "Kokoro 82M", voice: "Adventurous spirited narrator",
+                   accent: 0x6FE0C8, accent2: 0xFFE06A),
+        ]
+
+        return [eoe] + samples
     }()
 }

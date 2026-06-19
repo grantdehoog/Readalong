@@ -121,3 +121,86 @@ final class BookmarkStoreTests: XCTestCase {
         XCTAssertTrue(BookmarkStore.list(for: "eoe").isEmpty)
     }
 }
+
+/// Tests for `PlaybackPrefsStore` — narration speed + skip intervals that must now survive a
+/// relaunch (round-2 regression: the long-press speed/skip pickers reset to 1.0×/15/30 every
+/// launch because nothing persisted them). Runs against a throwaway suite.
+final class PlaybackPrefsStoreTests: XCTestCase {
+    private var suiteName = ""
+    private var original: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "PlaybackPrefsStoreTests-\(UUID().uuidString)"
+        original = PlaybackPrefsStore.defaults
+        PlaybackPrefsStore.defaults = UserDefaults(suiteName: suiteName)!
+    }
+
+    override func tearDown() {
+        PlaybackPrefsStore.defaults.removePersistentDomain(forName: suiteName)
+        PlaybackPrefsStore.defaults = original
+        super.tearDown()
+    }
+
+    func testDefaultsReturnedWhenNothingStored() {
+        // With nothing saved, the store returns the caller's fallbacks (no spurious 0 values).
+        XCTAssertEqual(PlaybackPrefsStore.rate(default: 1.0), 1.0, accuracy: 1e-6)
+        XCTAssertEqual(PlaybackPrefsStore.skipBack(default: 15), 15, accuracy: 1e-9)
+        XCTAssertEqual(PlaybackPrefsStore.skipForward(default: 30), 30, accuracy: 1e-9)
+    }
+
+    func testRateRoundTrips() {
+        PlaybackPrefsStore.setRate(1.5)
+        // A fresh read (different fallback) returns the saved value, not the fallback.
+        XCTAssertEqual(PlaybackPrefsStore.rate(default: 1.0), 1.5, accuracy: 1e-6)
+    }
+
+    func testSkipIntervalsRoundTrip() {
+        PlaybackPrefsStore.setSkipBack(45)
+        PlaybackPrefsStore.setSkipForward(60)
+        XCTAssertEqual(PlaybackPrefsStore.skipBack(default: 15), 45, accuracy: 1e-9)
+        XCTAssertEqual(PlaybackPrefsStore.skipForward(default: 30), 60, accuracy: 1e-9)
+    }
+}
+
+/// Tests that the backup envelope now carries the playback preferences (speed + skip intervals),
+/// so a Restore brings back the user's listening setup. Guards the round-2 fix that added the
+/// `playbackRate.v1` / `skipBack.v1` / `skipForward.v1` keys to `BackupStore.doubleKeys`.
+final class BackupStorePlaybackPrefsTests: XCTestCase {
+    private var suiteName = ""
+    private var original: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suiteName = "BackupStorePlaybackPrefsTests-\(UUID().uuidString)"
+        original = BackupStore.defaults
+        BackupStore.defaults = UserDefaults(suiteName: suiteName)!
+    }
+
+    override func tearDown() {
+        BackupStore.defaults.removePersistentDomain(forName: suiteName)
+        BackupStore.defaults = original
+        super.tearDown()
+    }
+
+    func testPlaybackPrefsSurviveBackupAndRestore() throws {
+        let d = BackupStore.defaults
+        // Seed non-default playback prefs.
+        d.set(1.75, forKey: PlaybackPrefsStore.rateKey)
+        d.set(45.0, forKey: PlaybackPrefsStore.skipBackKey)
+        d.set(60.0, forKey: PlaybackPrefsStore.skipForwardKey)
+
+        let json = BackupStore.exportJSON()
+
+        // Wipe them, then restore — the values must come back from the backup.
+        d.removeObject(forKey: PlaybackPrefsStore.rateKey)
+        d.removeObject(forKey: PlaybackPrefsStore.skipBackKey)
+        d.removeObject(forKey: PlaybackPrefsStore.skipForwardKey)
+        XCTAssertNil(d.object(forKey: PlaybackPrefsStore.rateKey))
+
+        try BackupStore.restore(from: json)
+        XCTAssertEqual(d.double(forKey: PlaybackPrefsStore.rateKey), 1.75, accuracy: 1e-9)
+        XCTAssertEqual(d.double(forKey: PlaybackPrefsStore.skipBackKey), 45.0, accuracy: 1e-9)
+        XCTAssertEqual(d.double(forKey: PlaybackPrefsStore.skipForwardKey), 60.0, accuracy: 1e-9)
+    }
+}

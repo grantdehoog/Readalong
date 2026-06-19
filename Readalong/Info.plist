@@ -2,10 +2,29 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>UIAppFonts</key>
+	<array>
+		<string>OpenDyslexic-Regular.otf</string>
+		<string>OpenDyslexic-Bold.otf</string>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
+		<!-- DashScope returns generated audio at insecure http:// OSS URLs (dashscope-result-*.
+		     oss-*.aliyuncs.com). The client upgrades those to https (the real fix); this scoped
+		     exception is a backstop so audio still loads if any http:// URL slips through. Limited
+		     to the user's chosen cloud provider's domain, not arbitrary loads. -->
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>aliyuncs.com</key>
+			<dict>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+			</dict>
+		</dict>
 	</dict>
 	<key>UIBackgroundModes</key>
 	<array>

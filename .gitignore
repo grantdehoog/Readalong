@@ -2,6 +2,9 @@
 *apiKey*
 *.apikey
 *.pem
+*.env
+.env
+secrets/
 
 # ── macOS ──────────────────────────────────────────────────────────────
 .DS_Store

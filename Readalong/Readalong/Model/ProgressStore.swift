@@ -44,6 +44,12 @@ enum ProgressStore {
         map[bookId] = Entry(chapter: max(0, chapter), time: max(0, time))
         writeEntries(map)
         defaults.set(bookId, forKey: lastBookKey)
+        // Mirror to the user's iCloud (no-op when iCloud is unavailable). Local file stays the
+        // source of truth; this just makes the same progress show up on their other devices.
+        Task { @MainActor in
+            CloudSync.shared.pushProgress(changed: bookId)
+            CloudSync.shared.pushLastBook()
+        }
     }
 
     /// Drop a book's saved progress (e.g. when it's removed from the library).
@@ -52,6 +58,10 @@ enum ProgressStore {
         map.removeValue(forKey: bookId)
         writeEntries(map)
         if lastBookId == bookId { defaults.removeObject(forKey: lastBookKey) }
+        Task { @MainActor in
+            CloudSync.shared.pushProgress(changed: bookId)
+            CloudSync.shared.pushLastBook()
+        }
     }
 
     // MARK: storage
@@ -98,6 +108,7 @@ enum BookmarkStore {
         marks.append(Bookmark(chapter: ch, time: t))
         map[bookId] = marks
         write(map)
+        pushToCloud()
     }
 
     /// Remove the bookmark nearest `time` in `chapter` (within `tolerance`); no-op if none.
@@ -110,6 +121,7 @@ enum BookmarkStore {
         marks.remove(at: idx)
         map[bookId] = marks.isEmpty ? nil : marks
         write(map)
+        pushToCloud()
     }
 
     /// Drop all bookmarks for a book (when it's removed from the library).
@@ -117,6 +129,13 @@ enum BookmarkStore {
         var map = all()
         map.removeValue(forKey: bookId)
         write(map)
+        pushToCloud()
+    }
+
+    /// Mirror bookmarks to the user's iCloud (no-op when iCloud is unavailable). Local file
+    /// remains the source of truth; remote bookmarks are merged by union on the other devices.
+    private static func pushToCloud() {
+        Task { @MainActor in CloudSync.shared.pushBookmarks() }
     }
 
     private static func all() -> [String: [Bookmark]] {
@@ -129,4 +148,39 @@ enum BookmarkStore {
         guard let data = try? JSONEncoder().encode(map) else { return }
         defaults.set(data, forKey: key)
     }
+}
+
+/// Persists the user's playback preferences — narration speed and the skip-back/forward
+/// intervals — in `UserDefaults`, so the choices made via the transport's long-press pickers
+/// and Settings survive relaunch (previously these reset to 1.0× / 15s / 30s every launch).
+///
+/// Read once when the `AudioController` is constructed and written whenever a preference changes.
+/// Kept tiny + value-typed (a `var defaults` only so tests can point at a scratch suite), matching
+/// the other stores. The same keys are mirrored into the backup envelope so a Restore brings them
+/// back too.
+enum PlaybackPrefsStore {
+    static let rateKey = "playbackRate.v1"
+    static let skipBackKey = "skipBack.v1"
+    static let skipForwardKey = "skipForward.v1"
+
+    /// Backing store. A `var` only so tests can point it at a scratch suite.
+    static var defaults: UserDefaults = .standard
+
+    /// Saved narration rate, or `fallback` if none/invalid was stored.
+    static func rate(default fallback: Float) -> Float {
+        let v = defaults.object(forKey: rateKey) as? Double
+        return v.map { Float($0) } ?? fallback
+    }
+    /// Saved skip-back seconds, or `fallback` if none was stored.
+    static func skipBack(default fallback: Double) -> Double {
+        defaults.object(forKey: skipBackKey) as? Double ?? fallback
+    }
+    /// Saved skip-forward seconds, or `fallback` if none was stored.
+    static func skipForward(default fallback: Double) -> Double {
+        defaults.object(forKey: skipForwardKey) as? Double ?? fallback
+    }
+
+    static func setRate(_ r: Float) { defaults.set(Double(r), forKey: rateKey) }
+    static func setSkipBack(_ s: Double) { defaults.set(s, forKey: skipBackKey) }
+    static func setSkipForward(_ s: Double) { defaults.set(s, forKey: skipForwardKey) }
 }

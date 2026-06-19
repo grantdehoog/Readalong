@@ -42,9 +42,11 @@ struct BrandMark: View {
 struct ReadalongTag: View {
     var size: CGFloat = 13
     var body: some View {
+        // Heavy weight + wider tracking so the wordmark reads as a confident badge above the
+        // cover, especially at the larger sizes used on the reading screen / library cards (#4).
         Text("READALONG")
-            .font(.system(size: size, weight: .bold))
-            .tracking(size * 0.16)
+            .font(.system(size: size, weight: .heavy))
+            .tracking(size * 0.20)
             .foregroundStyle(Brand.accent)
             .accessibilityHidden(true)
     }
@@ -94,7 +96,15 @@ struct CoverView: View {
 
     var body: some View {
         Group {
-            if let asset = book.coverAsset {
+            // Precedence (issue #5): a user-uploaded custom image wins; then a chosen palette
+            // (which re-skins to the generated gradient style — even for a book that ships
+            // artwork); then the book's own artwork (bundled asset / imported image / generated).
+            if let imageURL = CoverStore.imageURL(for: book.id),
+               let img = UIImage(contentsOfFile: imageURL.path) {
+                Image(uiImage: img).resizable().scaledToFill()
+            } else if let palette = CoverStore.override(for: book.id) {
+                GeneratedCover(book: book, palette: palette, showTitle: showTitleOverlay)
+            } else if let asset = book.coverAsset {
                 Image(asset).resizable().scaledToFill()
             } else if let url = book.coverURL, let img = UIImage(contentsOfFile: url.path) {
                 Image(uiImage: img).resizable().scaledToFill()
@@ -112,15 +122,21 @@ struct CoverView: View {
 
 struct GeneratedCover: View {
     let book: Book
+    /// Optional palette override (issue #5). When nil, the book's own accents are used, so this
+    /// view renders identically to before for un-skinned books.
+    var palette: CoverPalette? = nil
     var showTitle = true        // false when the title is already shown beside the cover
+
+    private var accent: Color { palette?.accent ?? book.accent }
+    private var accent2: Color { palette?.accent2 ?? book.accent2 }
 
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             ZStack {
-                LinearGradient(colors: [book.accent, Color(hex: 0x141A24), Color(hex: 0x0B0E14)],
+                LinearGradient(colors: [accent, Color(hex: 0x141A24), Color(hex: 0x0B0E14)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                RadialGradient(colors: [book.accent2.opacity(0.55), .clear],
+                RadialGradient(colors: [accent2.opacity(0.55), .clear],
                                center: .topTrailing, startRadius: 0, endRadius: w * 1.1)
                 RadialGradient(colors: [.white.opacity(0.22), .clear],
                                center: UnitPoint(x: 0.2, y: 0.12), startRadius: 0, endRadius: w * 0.7)

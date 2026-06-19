@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -128,6 +129,9 @@ def build_parser() -> argparse.ArgumentParser:
     narrate_parser.add_argument("--llm", choices=["openai", "openai-completions", "ollama"], default="openai")
     narrate_parser.add_argument("--llm-url", default="http://127.0.0.1:8080/v1/chat/completions")
     narrate_parser.add_argument("--llm-model", default="local")
+    narrate_parser.add_argument("--llm-api-key", default="",
+                                help="Bearer token for a hosted LLM endpoint (e.g. DashScope compatible-mode). "
+                                     "Falls back to $DASHSCOPE_API_KEY / $OPENAI_API_KEY if unset.")
     narrate_parser.add_argument("--llm-temperature", type=float, default=0.2)
     narrate_parser.add_argument("--llm-think", action=argparse.BooleanOptionalAction, default=False)
     narrate_parser.add_argument("--llm-max-tokens", type=int, default=3000)
@@ -158,6 +162,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_llm_api_key(args: argparse.Namespace) -> str:
+    """Resolve the LLM bearer token: explicit --llm-api-key, else common env vars.
+
+    Lets hosted OpenAI-compatible endpoints (notably DashScope compatible-mode) be used
+    without putting the key on the command line. Empty for local mlx_lm/ollama servers,
+    which need no auth.
+    """
+    return (
+        getattr(args, "llm_api_key", "")
+        or os.environ.get("DASHSCOPE_API_KEY", "")
+        or os.environ.get("OPENAI_API_KEY", "")
+    )
+
+
 def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--tts-backend", choices=["kokoro", "openai-speech", "command", "debug"], default="kokoro")
@@ -176,6 +194,9 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--llm", choices=["none", "openai", "openai-completions", "ollama"], default="none")
     parser.add_argument("--llm-url", default="http://127.0.0.1:8080/v1/chat/completions")
     parser.add_argument("--llm-model", default="local")
+    parser.add_argument("--llm-api-key", default="",
+                        help="Bearer token for a hosted LLM endpoint (e.g. DashScope compatible-mode). "
+                             "Falls back to $DASHSCOPE_API_KEY / $OPENAI_API_KEY if unset.")
     parser.add_argument("--llm-temperature", type=float, default=0.2)
     parser.add_argument("--llm-think", action=argparse.BooleanOptionalAction, default=False,
                         help="Allow the prep LLM to use chain-of-thought (off by default; reasoning models otherwise return empty text)")
@@ -247,6 +268,7 @@ def prepare(args: argparse.Namespace) -> None:
         timeout=600,
         think=args.llm_think,
         max_tokens=args.llm_max_tokens,
+        api_key=resolve_llm_api_key(args),
     )
     prepared = prepare_narration(
         source,
@@ -295,6 +317,7 @@ def narrate(args: argparse.Namespace) -> None:
         backend=args.llm, url=args.llm_url, model=args.llm_model,
         temperature=args.llm_temperature, timeout=600,
         think=args.llm_think, max_tokens=args.llm_max_tokens,
+        api_key=resolve_llm_api_key(args),
     )
     print(f"judge: chunking/cleaning/tagging {len(text):,} chars for {profile.name} "
           f"via {args.llm_model}", flush=True)
@@ -411,6 +434,7 @@ def render_parts(
         temperature=args.llm_temperature,
         think=getattr(args, "llm_think", False),
         max_tokens=getattr(args, "llm_max_tokens", 2048),
+        api_key=resolve_llm_api_key(args),
     )
     markup_mode = getattr(args, "markup_mode", "tts-script")
     narration_style = getattr(args, "narration_style", "") or style

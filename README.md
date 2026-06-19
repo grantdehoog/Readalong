@@ -21,7 +21,7 @@ once, never reloaded per segment). See [docs/PIPELINE.md](docs/PIPELINE.md).
 | [`books/`](books) | Source books (PDF/text). |
 | `hf_models/` | Downloaded model snapshots (gitignored). |
 | `out/` | Render outputs (gitignored). |
-| [`docs/`](docs) | [PIPELINE](docs/PIPELINE.md) · [CLI_STATUS](docs/CLI_STATUS.md) · [PROJECT](docs/PROJECT.md) · [PROMPTING_NOTES](docs/PROMPTING_NOTES.md). |
+| [`docs/`](docs) | [PIPELINE](docs/PIPELINE.md) · [CLOUD](docs/CLOUD.md) (no-local-models backend) · [CLI_STATUS](docs/CLI_STATUS.md) · [PROJECT](docs/PROJECT.md) · [PROMPTING_NOTES](docs/PROMPTING_NOTES.md). |
 | [`tests/`](tests) | Unit tests (`pytest`). |
 
 ## Setup
@@ -65,6 +65,25 @@ Or drive a single text/PDF yourself with the two servers running:
 
 Each render writes `text/`, `audio/` (one WAV per paragraph chunk), `book.wav`,
 `manifest.json`, and `sync.json` (paragraph-level timeline for the UI).
+
+### …or with NO local models (cloud backend)
+
+Don't want to download ~48 GB of models? Produce the same read-along package against
+**Alibaba Cloud Model Studio (DashScope)** under **your own API key** — cloud LLM judge +
+cloud TTS, no GPU, no model download. Put your key in `secrets/dashscope.env` (gitignored)
+and run:
+
+```bash
+.venv314/bin/python scripts/cloud_render.py book.txt \
+  --out out/cloud-book --title "My Book" --author "Author" --voice narrator
+# (add --dry-run to preview the plan, or --limit-chunks 2 to keep a test cheap)
+```
+
+This emits the same self-contained `readalong/2` package the tvOS app imports. The cloud
+backend also supports **voice cloning** (narrate in your own voice) and a drop-in cloud
+TTS server you can point the normal pipeline's `--speech-url` at. It is BYOB-cloud: your
+text/voice is sent to Alibaba under your key (the local path keeps everything on-device).
+See **[docs/CLOUD.md](docs/CLOUD.md)**.
 
 ## Audition voices
 

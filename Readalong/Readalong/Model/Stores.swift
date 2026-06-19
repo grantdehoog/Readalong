@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor
 @Observable
 final class LibraryStore {
+    /// All books in the library, *unsorted* (bundled first, then imported). The library view
+    /// reads `sorted` for display; this raw list is the input to whatever sort mode is active.
     var books: [Book]
     var importing = false
     var importError: String?
@@ -13,11 +15,41 @@ final class LibraryStore {
 
     func reload() { books = Catalog.bundled + ImportedBooks.loadAll() }
 
+    /// Books ordered for display per the user's chosen `LibrarySort` (persisted in
+    /// `LibrarySortStore`). `.custom` honours `BookOrderStore`; `.recent` orders by last-opened
+    /// (see `RecencyStore`) with never-opened books falling back to title order; alpha modes
+    /// sort by title. The view re-reads this when sort/order/recency stores post a change.
+    var sorted: [Book] {
+        switch LibrarySortStore.current {
+        case .alpha:
+            return books.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        case .reverseAlpha:
+            return books.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedDescending }
+        case .recent:
+            // Most-recent first; books never opened sort after, in title order. Comparing on a
+            // single title-sorted base list keeps the never-opened tail stable.
+            let byTitle = books.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            return byTitle.sorted { a, b in
+                switch (RecencyStore.lastOpened(a.id), RecencyStore.lastOpened(b.id)) {
+                case let (da?, db?): return da > db     // both opened → newer first
+                case (_?, nil):      return true        // opened before never-opened
+                case (nil, _?):      return false
+                case (nil, nil):     return false       // neither opened → keep title order
+                }
+            }
+        case .custom:
+            return BookOrderStore.apply(to: books)
+        }
+    }
+
     func removeImported(_ book: Book) {
         guard book.isImported else { return }
         ImportedBooks.delete(bookId: book.id)
         ProgressStore.forget(bookId: book.id)
         BookmarkStore.forget(bookId: book.id)
+        RecencyStore.forget(book.id)
+        BookOrderStore.forget(book.id)
+        CoverStore.clear(for: book.id)        // also drop any custom artwork/palette override
         reload()
     }
 

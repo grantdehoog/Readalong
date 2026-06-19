@@ -23,8 +23,77 @@ enum Brand {
 enum ThemeMode: String, CaseIterable, Identifiable {
     case dark, light
     var id: String { rawValue }
-    var label: String { self == .dark ? "Dark" : "Light" }
+    var label: String { self == .dark ? String(localized: "Dark") : String(localized: "Light") }
     var symbol: String { self == .dark ? "moon.stars.fill" : "sun.max.fill" }
+}
+
+// MARK: - Reading typeface
+
+/// Typeface used for the synced reading text. `openDyslexic` ships the SIL-OFL
+/// OpenDyslexic faces (heavier baselines + weighted bottoms) which many dyslexic
+/// readers find easier to track — the single highest-value accessibility choice here.
+enum ReadingFont: String, CaseIterable, Identifiable {
+    case system, serif, openDyslexic
+    var id: String { rawValue }
+    /// Short label for the segmented picker (kept tight so the row never wraps).
+    var label: String {
+        switch self {
+        case .system:       return String(localized: "System")
+        case .serif:        return String(localized: "Serif")
+        case .openDyslexic: return String(localized: "Dyslexic")
+        }
+    }
+}
+
+// MARK: - In-app UI language override
+
+/// Per-app interface language. `system` follows the device language; every other case redirects
+/// the running app's string lookups to that language's catalog *immediately* (see
+/// `LanguageBundle`) AND writes Apple's per-app `AppleLanguages` override so the next cold launch
+/// and the system formatters agree. No relaunch is required to see the UI change.
+///
+/// Native names stay untranslated (a language is always listed in its own script, the platform
+/// convention); only "System" and "English" localize so they read naturally in the active UI.
+enum AppLanguage: String, CaseIterable, Identifiable {
+    case system
+    case en
+    case es
+    case zhHans = "zh-Hans"
+    case fr
+    case de
+    case ptBR = "pt-BR"
+    case it
+    case ja
+    case ko
+    case ru
+    case hi
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: return String(localized: "System")
+        case .en:     return String(localized: "English")
+        case .es:     return "Español"
+        case .zhHans: return "中文"
+        case .fr:     return "Français"
+        case .de:     return "Deutsch"
+        case .ptBR:   return "Português"
+        case .it:     return "Italiano"
+        case .ja:     return "日本語"
+        case .ko:     return "한국어"
+        case .ru:     return "Русский"
+        case .hi:     return "हिन्दी"
+        }
+    }
+
+    /// The language code handed to `LanguageBundle` / `AppleLanguages`. `nil` for "System" so the
+    /// device language wins (no override, no redirect).
+    var code: String? { self == .system ? nil : rawValue }
+
+    /// Locale identifier for the SwiftUI `\.locale` environment override (drives date/number
+    /// formatting and text-direction inference). `nil` for "System" → use the device locale.
+    var localeIdentifier: String? { code }
 }
 
 @MainActor
@@ -33,12 +102,28 @@ final class ThemeManager {
     var mode: ThemeMode { didSet { persist() } }
     /// Reading-text size multiplier (0.8 … 1.4).
     var fontScale: Double { didSet { persist() } }
+    /// Typeface for the synced reading text (System / Serif / OpenDyslexic).
+    var readingFont: ReadingFont { didSet { persist() } }
+    /// Interface language. Writing it (1) redirects the running app's string lookups to that
+    /// language's catalog immediately (via `LanguageBundle`), (2) writes Apple's `AppleLanguages`
+    /// override for the next cold launch / system formatters, and (3) bumps `languageToken` so the
+    /// SwiftUI view tree re-renders and re-resolves every string. No relaunch required.
+    var appLanguage: AppLanguage { didSet { applyLanguage(); persist() } }
+
+    /// Bumped on every language change. `RootView` keys its content `.id(...)` on this so the whole
+    /// tab tree is rebuilt and every `Text`/`String(localized:)` re-resolves in the new language.
+    private(set) var languageToken = 0
 
     init(_ mode: ThemeMode = .dark) {
         let d = UserDefaults.standard
         self.mode = ThemeMode(rawValue: d.string(forKey: "themeMode") ?? "") ?? mode
         let fs = d.double(forKey: "fontScale")
         self.fontScale = fs > 0 ? fs : 1.0
+        self.readingFont = ReadingFont(rawValue: d.string(forKey: "readingFont") ?? "") ?? .system
+        self.appLanguage = AppLanguage(rawValue: d.string(forKey: "appLanguage") ?? "") ?? .system
+        // Install the bundle redirect at startup so the very first strings already resolve in the
+        // persisted language (didSet does NOT fire from the initializer, so seed it explicitly).
+        LanguageBundle.activate(language: appLanguage.code)
     }
 
     var colorScheme: ColorScheme { mode == .dark ? .dark : .light }
@@ -46,9 +131,29 @@ final class ThemeManager {
 
     static let fontSteps: [(String, Double)] = [("S", 0.85), ("M", 1.0), ("L", 1.18), ("XL", 1.38)]
 
+    /// Apply the per-app language override live.
+    /// 1. Redirect the running app's string lookups to the selected catalog (relaunch-free).
+    /// 2. Write `AppleLanguages` (read by the system at launch + by `Locale`/formatters); `.system`
+    ///    removes it so the device language wins.
+    /// 3. Bump `languageToken` to force the SwiftUI tree to re-render in the new language.
+    private func applyLanguage() {
+        LanguageBundle.setLanguage(appLanguage.code)
+
+        let d = UserDefaults.standard
+        if let code = appLanguage.code {
+            d.set([code], forKey: "AppleLanguages")
+        } else {
+            d.removeObject(forKey: "AppleLanguages")
+        }
+
+        languageToken &+= 1
+    }
+
     private func persist() {
         UserDefaults.standard.set(mode.rawValue, forKey: "themeMode")
         UserDefaults.standard.set(fontScale, forKey: "fontScale")
+        UserDefaults.standard.set(readingFont.rawValue, forKey: "readingFont")
+        UserDefaults.standard.set(appLanguage.rawValue, forKey: "appLanguage")
     }
 }
 

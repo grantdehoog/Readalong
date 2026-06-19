@@ -145,6 +145,16 @@
 			knownRegions = (
 				en,
 				Base,
+				es,
+				"zh-Hans",
+				fr,
+				de,
+				"pt-BR",
+				it,
+				ja,
+				ko,
+				ru,
+				hi,
 			);
 			mainGroup = READALONG000000000000002;
 			minimizedProjectReferenceProxies = 1;
@@ -304,6 +314,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Readalong;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Readalong runs a temporary local web server so you can upload audiobook packages from a computer or phone on your Wi-Fi.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Readalong uses a connected microphone (such as AirPods) to record a short voice sample when you choose to clone a voice in the Create tab.";
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.readalong.tv;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -329,6 +340,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Readalong;
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Readalong runs a temporary local web server so you can upload audiobook packages from a computer or phone on your Wi-Fi.";
+				INFOPLIST_KEY_NSMicrophoneUsageDescription = "Readalong uses a connected microphone (such as AirPods) to record a short voice sample when you choose to clone a voice in the Create tab.";
 				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.readalong.tv;
 				PRODUCT_NAME = "$(TARGET_NAME)";
