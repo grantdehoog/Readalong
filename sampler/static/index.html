@@ -11,9 +11,9 @@
 
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark">R</div>
+        <div class="brand-mark" aria-hidden="true">R</div>
         <div>
-          <div class="brand-title">Voice Lab</div>
+          <h1 class="brand-title">Voice Lab</h1>
           <div class="brand-subtitle">Design, save &amp; narrate voices</div>
         </div>
       </div>
@@ -45,9 +45,9 @@
           </div>
         </div>
 
-        <div class="seg create-seg" id="createSeg">
-          <button type="button" data-mode="design" class="on">Design</button>
-          <button type="button" data-mode="upload">Upload your own</button>
+        <div class="seg create-seg" id="createSeg" role="group" aria-label="Voice creation method">
+          <button type="button" data-mode="design" class="on" aria-pressed="true">Design</button>
+          <button type="button" data-mode="upload" aria-pressed="false">Upload your own</button>
         </div>
 
         <!-- Design mode -->
@@ -93,7 +93,7 @@
                 <input type="number" id="designN" min="1" max="6" value="3" />
               </label>
               <button class="primary-btn" id="designGenBtn" type="submit">Generate candidates</button>
-              <span class="action-note" id="designNote">Slow — ~15–60s for 3 voices.</span>
+              <span class="action-note" id="designNote" role="status" aria-live="polite">Slow — ~15–60s for 3 voices.</span>
             </div>
           </div>
           <div class="result-grid candidate-grid" id="candidateGrid"></div>
@@ -101,9 +101,9 @@
 
         <!-- Upload mode -->
         <form class="create-mode" id="uploadMode" hidden>
-          <div class="seg upload-source-seg" id="uploadSourceSeg">
-            <button type="button" data-source="record" class="on">Record</button>
-            <button type="button" data-source="file">Choose a file</button>
+          <div class="seg upload-source-seg" id="uploadSourceSeg" role="group" aria-label="Clip source">
+            <button type="button" data-source="record" class="on" aria-pressed="true">Record</button>
+            <button type="button" data-source="file" aria-pressed="false">Choose a file</button>
           </div>
 
           <!-- Record a clip from the mic -->
@@ -112,7 +112,7 @@
               <div class="record-controls">
                 <button type="button" class="primary-btn record-btn" id="recordBtn">● Record</button>
                 <button type="button" class="ghost-btn stop-btn" id="stopBtn" hidden>■ Stop</button>
-                <span class="record-status" id="recordStatus">Aim for a clear 5–15s clip in a quiet room.</span>
+                <span class="record-status" id="recordStatus" role="status" aria-live="polite">Aim for a clear 5–15s clip in a quiet room.</span>
               </div>
               <div class="record-preview" id="recordPreview" hidden>
                 <audio controls id="recordAudio"></audio>
@@ -139,7 +139,7 @@
           </label>
           <div class="cv-row">
             <button class="primary-btn" id="uploadBtn" type="submit">Save voice</button>
-            <span class="action-note" id="uploadNote">A transcript is required so we can clone the voice.</span>
+            <span class="action-note" id="uploadNote" role="status" aria-live="polite">A transcript is required so we can clone the voice.</span>
           </div>
         </form>
       </section>
@@ -154,7 +154,7 @@
           </div>
         </div>
 
-        <div class="narrate-selected" id="narrateSelected">No voice selected — pick one from <strong>Your voices</strong> above.</div>
+        <div class="narrate-selected" id="narrateSelected" role="status" aria-live="polite">No voice selected — pick one from <strong>Your voices</strong> above.</div>
 
         <label class="cv-field">
           <span>Text to narrate</span>
@@ -162,7 +162,7 @@
         </label>
         <div class="action-row">
           <button class="primary-btn" id="narrateBtn" type="button" disabled>Narrate in this voice</button>
-          <div class="action-note" id="narrateNote">Select a voice above first.</div>
+          <div class="action-note" id="narrateNote" role="status" aria-live="polite">Select a voice above first.</div>
         </div>
         <div class="result-grid narrate-takes" id="narrateTakes"></div>
       </section>

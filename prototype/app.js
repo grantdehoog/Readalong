@@ -358,8 +358,12 @@ function updateActiveSegment(index, scroll) {
   const active = lines[index];
   if (active) {
     els.playerLine.textContent = active.textContent;
-    if (scroll) active.scrollIntoView({ block: "center", behavior: "smooth" });
+    if (scroll) active.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
   }
+}
+
+function prefersReducedMotion() {
+  return window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 function setPlayButtonState(playing) {

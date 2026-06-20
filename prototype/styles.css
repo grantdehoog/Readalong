@@ -610,3 +610,30 @@ input:focus-visible,
     display: none;
   }
 }
+
+/* Honor reduced-motion: stop lyric slides, focus zooms, and smooth scroll. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .lyrics-scroll {
+    scroll-behavior: auto;
+  }
+
+  .lyric-line.active {
+    transform: none;
+  }
+
+  button:focus-visible,
+  select:focus-visible,
+  input:focus-visible,
+  .book-card:focus-visible,
+  .lyric-line:focus-visible {
+    transform: none;
+  }
+}

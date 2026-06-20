@@ -90,7 +90,8 @@ function selectVoice(v) {
   syncNarrateSelection();
   document.querySelectorAll("#voiceGrid .voice-card").forEach((el) =>
     el.classList.toggle("selected", el.dataset.id === v.id));
-  $("narratePanel").scrollIntoView({ behavior: "smooth", block: "start" });
+  const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  $("narratePanel").scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
 }
 
 async function renameVoice(v) {
@@ -134,7 +135,11 @@ function initCreate() {
   const seg = $("createSeg");
   seg.querySelectorAll("button").forEach((b) => {
     b.addEventListener("click", () => {
-      seg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      seg.querySelectorAll("button").forEach((x) => {
+        const on = x === b;
+        x.classList.toggle("on", on);
+        x.setAttribute("aria-pressed", on ? "true" : "false");
+      });
       const mode = b.dataset.mode;
       $("designMode").hidden = mode !== "design";
       $("uploadMode").hidden = mode !== "upload";
@@ -345,7 +350,11 @@ function initRecord() {
   const seg = $("uploadSourceSeg");
   seg.querySelectorAll("button").forEach((b) => {
     b.addEventListener("click", () => {
-      seg.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b));
+      seg.querySelectorAll("button").forEach((x) => {
+        const on = x === b;
+        x.classList.toggle("on", on);
+        x.setAttribute("aria-pressed", on ? "true" : "false");
+      });
       rec.source = b.dataset.source;
       $("recordSource").hidden = rec.source !== "record";
       $("fileSource").hidden = rec.source !== "file";

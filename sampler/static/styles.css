@@ -86,7 +86,7 @@ textarea:focus-visible,
   font-size: 1.3rem;
   box-shadow: 0 8px 24px rgba(101, 209, 255, 0.28);
 }
-.brand-title { font-size: 1.3rem; font-weight: 750; letter-spacing: 0.2px; }
+.brand-title { font-size: 1.3rem; font-weight: 750; letter-spacing: 0.2px; margin: 0; line-height: 1.2; }
 .brand-subtitle { color: var(--muted); font-size: 0.85rem; margin-top: 1px; }
 .top-meta { color: var(--muted); font-size: 0.9rem; }
 
@@ -393,4 +393,19 @@ input[type="range"]::-moz-range-thumb {
   .top-meta { display: none; }
   .page { padding: 1.25rem 1rem 4rem; }
   .vc-actions .ghost-btn, .vc-actions .primary-btn { flex: 1; }
+}
+
+/* Respect users who ask for less motion: drop the transforms, blooms-in,
+   and spinners down to near-instant so nothing slides or pulses. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .primary-btn:hover:not(:disabled),
+  .chip:hover { transform: none; }
 }
