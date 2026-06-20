@@ -37,6 +37,13 @@ final class DashScopeClient {
     /// the dated model id may roll forward — confirm the current one for the account.
     static let defaultVCTargetModel = "qwen3-tts-vc-2026-01-22"
 
+    /// Voice-DESIGN synthesis model — `qwen3-tts-vd-2026-01-26`. A voice minted from a free-text
+    /// description via the `qwen-voice-design` meta-model must be synthesized against THIS model (the
+    /// design model and the synthesis model have to match, per DashScope). Used by the British presets,
+    /// whose voices are designed (the qwen3-tts catalog has no native British voice). VERIFY ON DEVICE:
+    /// the dated id may roll forward — confirm the current one for the account.
+    static let voiceDesignTTSModel = "qwen3-tts-vd-2026-01-26"
+
     /// Language hint sent with every synth (matches the Python client's default).
     static let languageType = "English"
 
@@ -220,7 +227,11 @@ final class DashScopeClient {
     private static let retryStatuses: Set<Int> = [429, 500, 502, 503, 504]
     private static let maxRetries = 3
     private static let backoffSeconds = 1.5
-    private static let timeout: TimeInterval = 120
+    /// Per-request timeout. Kept moderate (not the old 120s): a single paragraph synth + its audio
+    /// download finishes well inside this, so a hung connection is detected and RETRIED sooner instead
+    /// of stalling a whole chapter for two minutes before giving up. The book generator adds a second
+    /// layer of retries on top (so a transient stall never loses the chunks already done).
+    private static let timeout: TimeInterval = 75
 
     /// POST a JSON body to a DashScope endpoint and return the parsed JSON object. Retries
     /// 429/5xx with exponential backoff; surfaces the server's message (never the key) otherwise.
@@ -246,7 +257,7 @@ final class DashScopeClient {
                     }
                     return obj
                 }
-                let message = Self.snippet(data)
+                let message = Self.friendlyError(from: data)
                 if Self.retryStatuses.contains(http.statusCode), attempt < Self.maxRetries - 1 {
                     lastError = .httpStatus(http.statusCode, message)
                     try await Self.sleep(attempt: attempt, retryAfter: http.value(forHTTPHeaderField: "Retry-After"))
@@ -394,6 +405,25 @@ final class DashScopeClient {
         let s = String(String.UnicodeScalarView(allowed))
         let trimmed = s.isEmpty ? "voice" : String(s.prefix(20))
         return trimmed
+    }
+
+    /// Turn a DashScope error-response body into a human message. DashScope returns errors as
+    /// `{"code":"…","message":"…"}`; we surface the `message` (with the code) rather than raw JSON, and
+    /// for the common "free tier exhausted" quota error (HTTP 403 `AllocationQuota.FreeTierOnly`) we give
+    /// the exact next step. Falls back to a short raw snippet for anything unparseable.
+    private static func friendlyError(from data: Data) -> String {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return snippet(data)
+        }
+        let code = (obj["code"] as? String) ?? ""
+        let message = (obj["message"] as? String) ?? ""
+        if code.contains("FreeTierOnly") || message.lowercased().contains("free tier") {
+            return "Your DashScope free tier for this voice/model is used up. In the DashScope (Model "
+                + "Studio) console, turn off “use free tier only” to keep generating on paid usage, then "
+                + "try again. (Tip: the British voices use a separate model with its own free allowance.)"
+        }
+        if !message.isEmpty { return code.isEmpty ? message : "\(message) (\(code))" }
+        return snippet(data)
     }
 
     /// First ~300 chars of a response body, for an error message (never the key — these are server

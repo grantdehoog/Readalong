@@ -91,7 +91,7 @@ final class GenerationCoordinator {
     /// the project's *current* voice (task 4) — already-generated chapters kept their own voice. No-op
     /// if a generation is already running (one at a time).
     func start(projectId: String, chapterId: String,
-               apiKeys: ApiKeyStore, voices: VoiceStore,
+               apiKeys: ApiKeyStore, voices: VoiceStore, backend: TTSBackendStore,
                projects: BookProjectStore, library: LibraryStore) {
         guard activeChapterId == nil else { return }   // already running (the UI also disables the button)
         guard let project = projects.project(id: projectId) else {
@@ -101,19 +101,24 @@ final class GenerationCoordinator {
             return
         }
         let chapterTitle = project.chapters.first { $0.id == chapterId }?.title ?? ""
-        // A missing key would otherwise fail deep in the network call with a cryptic message — catch
-        // it up front and tell the user exactly what to do (task 4).
-        guard apiKeys.isConfigured else {
-            lastError = GenerationFailure(
-                projectId: projectId, chapterId: chapterId, chapterTitle: chapterTitle,
-                message: "Add your DashScope API key in the Create tab before generating — generation is billed to your own key.")
-            return
+        // The CLOUD backend bills to the user's key, so a missing key would otherwise fail deep in the
+        // network call with a cryptic message — catch it up front and tell the user what to do (task 4).
+        // The LOCAL backend renders on the user's Mac for free, so it needs no key — skip the gate.
+        if backend.backend == .cloud {
+            guard apiKeys.isConfigured else {
+                lastError = GenerationFailure(
+                    projectId: projectId, chapterId: chapterId, chapterTitle: chapterTitle,
+                    message: "Add your DashScope API key in the Create tab before generating — generation is billed to your own key.")
+                return
+            }
         }
 
         // Starting fresh: clear any stale failure banner so the UI immediately reflects "working".
         lastError = nil
 
-        let gen = generator ?? BookGenerator(client: DashScopeClient(store: apiKeys))
+        // Build a fresh generator bound to the ACTIVE backend's engine each generation, so toggling
+        // cloud↔local takes effect immediately (the engine is captured at construction). Cheap to build.
+        let gen = BookGenerator(client: backend.makeEngine(apiKeys: apiKeys))
         generator = gen
         activeProjectId = projectId
         activeChapterId = chapterId

@@ -4,9 +4,10 @@ import SwiftUI
 
 /// First stage of book creation: upload the source text over the LAN server (`UploadServer` in
 /// book-source mode), then show what was parsed — including the **text-coverage warning** for a
-/// scanned/image-only PDF. The Continue/Cancel actions live together in the sheet's bottom action
-/// row (see `CreateBookSheet.footer`), not inside this card, so the navigation reads like a normal
-/// dialog; here the card just confirms what we extracted and lets the user send a different file.
+/// scanned/image-only PDF. The Continue/Cancel actions live together in the sheet's pinned bottom
+/// action bar (see `CreateBookSheet.actionBar`), not inside this card, so they're always visible and
+/// the navigation reads like a normal dialog; here the card just confirms what we extracted and lets
+/// the user send a different file.
 struct SourceStageView: View {
     @Environment(\.colorScheme) private var scheme
     let server: UploadServer
@@ -14,6 +15,14 @@ struct SourceStageView: View {
     let parseError: String?
     /// True while a freshly-received upload is being read/parsed off the main thread (task 1).
     var isParsing: Bool = false
+    /// True while the on-device LLM is repairing the extracted text (local backend only). A DISTINCT
+    /// state from `isParsing` because cleaning a real book can take a while — the user must see it's
+    /// working, with its own "Cleaning text with on-device AI…" card.
+    var isCleaning: Bool = false
+    /// A small, NON-blocking note shown once cleaning was skipped/failed (cleaner unreachable) — so the
+    /// user knows generation will proceed on the raw extracted text. nil when cleaning ran (or wasn't
+    /// attempted on the cloud backend).
+    var cleanNote: String? = nil
 
     var body: some View {
         ScrollView {
@@ -24,8 +33,11 @@ struct SourceStageView: View {
                 uploadCard
 
                 // Loading state while we read the upload — so it's obvious something's happening
-                // (the user reported "I couldn't really tell that it was loading").
-                if isParsing {
+                // (the user reported "I couldn't really tell that it was loading"). Cleaning is a SECOND,
+                // longer phase after parsing on the local backend, with its own distinct card.
+                if isCleaning {
+                    cleaningCard
+                } else if isParsing {
                     parsingCard
                 } else if let parsed {
                     parsedCard(parsed)
@@ -36,6 +48,14 @@ struct SourceStageView: View {
                         .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(scheme.hairline, lineWidth: 1))
                 }
 
+                // After a successful parse, if cleaning was skipped/failed, a calm non-blocking note so
+                // the user knows we're proceeding on the raw text (never shown while still working).
+                if let cleanNote, !isParsing, !isCleaning, parsed != nil {
+                    Label(cleanNote, systemImage: "info.circle")
+                        .font(.system(size: 18)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 // No-OCR caveat, always visible up front (the brief's text-coverage point).
                 Label("Readalong narrates real text — it does not OCR images. A scanned PDF (pictures of pages) won't produce audio.",
                       systemImage: "info.circle")
@@ -43,10 +63,8 @@ struct SourceStageView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: 1100, alignment: .leading).frame(maxWidth: .infinity)
-            // Reserve the footer's full footprint so the upload status line / URL / QR and the no-OCR
-            // caveat (the bottom-most content) clear the floating Cancel / Continue row with a clear gap.
             .padding(.horizontal, Layout.edgeH).padding(.top, 44)
-            .padding(.bottom, CreateBookSheet.footerClearance)
+            .padding(.bottom, CreateBookSheet.scrollBottomPadding)
         }
     }
 
@@ -59,6 +77,26 @@ struct SourceStageView: View {
                     Text("Reading your book…")
                         .font(.system(size: 22, weight: .semibold)).foregroundStyle(.primary)
                     Text("Extracting the text and checking it's narratable. This is quick for a .txt and a moment longer for a big PDF.")
+                        .font(.system(size: 18)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    /// Shown while the on-device LLM repairs the extracted text (local backend). A SEPARATE card from
+    /// parsing because this step is slower — PDF extraction produces run-together words, broken
+    /// hyphenation, and stray glyphs, and the cleaner fixes those (and strips frontmatter) before the
+    /// book is split. The copy sets the expectation that a long book takes longer.
+    private var cleaningCard: some View {
+        card(title: "Cleaning text with on-device AI…", icon: "wand.and.sparkles") {
+            HStack(spacing: 18) {
+                ProgressView().tint(Brand.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Cleaning text with on-device AI…")
+                        .font(.system(size: 22, weight: .semibold)).foregroundStyle(.primary)
+                    Text("Repairing run-together words and broken hyphenation from the PDF, and trimming front-matter, so the narration and synced text read cleanly. A short story takes a few seconds; a long book can take a few minutes.")
                         .font(.system(size: 18)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -182,6 +220,8 @@ struct ChaptersStageView: View {
     /// The app-level generation owner (task 5) — runs the work so leaving this sheet doesn't cancel
     /// it, and exposes the live state to re-bind to on return.
     @Environment(GenerationCoordinator.self) private var generation
+    /// Which backend (this Mac vs cloud) generation runs against — local needs no API key.
+    @Environment(TTSBackendStore.self) private var backend
 
     let projectId: String
     /// The narrator chosen at creation (fallback only); the live per-project narrator is the
@@ -208,7 +248,8 @@ struct ChaptersStageView: View {
                     header(project)
 
                     // Inline failure banner (task 4): if a generation for THIS project failed, surface
-                    // it prominently with the message + a retry, so generation never silently stops.
+                    // it prominently with the message; retrying is the headline hold-to-confirm's job (the
+                    // failed chapter is the next pending one), so generation never silently stops.
                     if let failure = generation.lastError, failure.projectId == projectId {
                         errorBanner(failure)
                     }
@@ -225,7 +266,8 @@ struct ChaptersStageView: View {
                     ChapterNarratorCard(projectId: projectId, currentVoiceId: project.effectiveVoiceId,
                                         enabled: !generation.isBusy)
 
-                    // Per-chapter rows (status, live progress, individual retry/re-generate).
+                    // Per-chapter rows: status, live progress, and (for a finished chapter) Re-generate.
+                    // Generating the NEXT pending chapter is the headline press-and-hold's job only.
                     VStack(spacing: 12) {
                         ForEach(Array(project.chapters.enumerated()), id: \.element.id) { _, ch in
                             ChapterRow(
@@ -234,14 +276,15 @@ struct ChaptersStageView: View {
                                 narratorModel: currentVoice?.model,
                                 isActive: generation.isGenerating(projectId: projectId, chapterId: ch.id),
                                 generator: liveGenerator,
-                                canGenerate: apiKeys.isConfigured && !generation.isBusy,
+                                canGenerate: (backend.isLocal || apiKeys.isConfigured) && !generation.isBusy,
                                 onGenerate: { generate(chapterId: ch.id) },
                                 onCancel: { generation.cancel() })
                         }
                     }
                     .focusSection()
 
-                    if !apiKeys.isConfigured {
+                    // The key warning only applies to the cloud backend — local generation needs no key.
+                    if backend.backend == .cloud && !apiKeys.isConfigured {
                         WarningNote("Add your DashScope API key in the Create tab before generating — generation is billed to your own key.")
                     }
 
@@ -261,10 +304,8 @@ struct ChaptersStageView: View {
                 }
             }
             .frame(maxWidth: 1100, alignment: .leading).frame(maxWidth: .infinity)
-            // Reserve the footer's full footprint so the "Download the audiobook package" button (the
-            // last content, and focusable) clears the floating Done row with a clear gap.
             .padding(.horizontal, Layout.edgeH).padding(.top, 44)
-            .padding(.bottom, CreateBookSheet.footerClearance)
+            .padding(.bottom, CreateBookSheet.scrollBottomPadding)
         }
     }
 
@@ -284,7 +325,8 @@ struct ChaptersStageView: View {
     }
 
     /// The inline error banner shown when a generation for this project failed (task 4). States what
-    /// went wrong and offers Retry (re-runs the failed chapter) + Dismiss, so the user is never left
+    /// went wrong and points the user at the headline press-and-hold to retry (the single generate
+    /// trigger — the failed chapter is the next pending one), plus a Dismiss, so the user is never left
     /// staring at a stalled screen with no feedback.
     private func errorBanner(_ failure: GenerationCoordinator.GenerationFailure) -> some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -295,20 +337,15 @@ struct ChaptersStageView: View {
                  : "“\(failure.chapterTitle)” — \(failure.message)")
                 .font(.system(size: 20, weight: .medium)).foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 16) {
-                Button {
-                    generate(chapterId: failure.chapterId)
-                } label: {
-                    Label("Retry", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.glassProminent).tint(Brand.accent)
+            // No Retry button here: a failed chapter is the next pending one, so retrying it is the
+            // headline press-and-hold's job — keeping generation behind a SINGLE hold-to-confirm trigger
+            // with no one-tap alternative. The banner just explains the failure and clears itself.
+            Text("To try again, use “Generate the next chapter” above and press and hold.")
+                .font(.system(size: 18)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Dismiss") { generation.clearError() }
+                .buttonStyle(.bordered).tint(Brand.accent)
                 .font(.system(size: 21, weight: .semibold))
-                .disabled(!apiKeys.isConfigured || generation.isBusy)
-
-                Button("Dismiss") { generation.clearError() }
-                    .buttonStyle(.bordered).tint(Brand.accent)
-                    .font(.system(size: 21, weight: .semibold))
-            }
         }
         .padding(.horizontal, 30).padding(.vertical, 22)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -341,9 +378,7 @@ struct ChaptersStageView: View {
                       systemImage: "wand.and.stars")
                     .font(.system(size: 26, weight: .semibold)).foregroundStyle(.primary)
 
-                Text(isFirst
-                     ? "Generate just the first chapter to start — you only pay for what you generate. You can add the rest one at a time afterward."
-                     : "Continue the book one chapter at a time. Each press generates the next chapter and bills only that chapter to your key.")
+                Text(nextChapterBlurb(isFirst: isFirst))
                     .font(.system(size: 19)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -358,15 +393,24 @@ struct ChaptersStageView: View {
                 } else {
                     HoldToConfirmButton(
                         title: "Press and hold to generate \(next.title)",
-                        subtitle: "≈ \(CostEstimator.formatUSD(cost)) (incl. 20%) · \(time)",
+                        // Local generation is free on the user's Mac, so show "Free" instead of a price.
+                        subtitle: backend.isLocal
+                            ? "Free on your Mac · \(time)"
+                            : "≈ \(CostEstimator.formatUSD(cost)) (incl. 20%) · \(time)",
                         systemImage: next.status == .failed ? "arrow.clockwise" : "waveform",
-                        enabled: apiKeys.isConfigured && !generation.isBusy) {
+                        enabled: (backend.isLocal || apiKeys.isConfigured) && !generation.isBusy,
+                        // A deliberately long hold (≈2.5s) so generation is never triggered by a stray
+                        // press (it spends money on cloud, and is a real render either way). The single
+                        // generate control on this screen.
+                        holdDuration: 2.5) {
                             generate(chapterId: next.id)
                         }
 
                     if !later.isEmpty {
                         let laterCost = CostEstimator.withMarkup(CostEstimator.estimateTTSCost(numChars: laterChars, model: narratorModel))
-                        Text("After this, \(later.count) more chapter\(later.count == 1 ? "" : "s") remain — ≈ \(CostEstimator.formatUSD(laterCost)) (incl. 20%) to finish the book.")
+                        Text(backend.isLocal
+                             ? "After this, \(later.count) more chapter\(later.count == 1 ? "" : "s") remain — generate them free on your Mac, one at a time."
+                             : "After this, \(later.count) more chapter\(later.count == 1 ? "" : "s") remain — ≈ \(CostEstimator.formatUSD(laterCost)) (incl. 20%) to finish the book.")
                             .font(.system(size: 17)).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -407,14 +451,17 @@ struct ChaptersStageView: View {
             HStack(spacing: 28) {
                 stat("\(project.generatedCount)/\(project.chapters.count)", "chapters done")
                 stat("\(project.totalChars.formattedGrouped)", "total characters")
-                stat("≈ \(CostEstimator.formatUSD(total))", "whole-book est.")
+                // Local generation is free; show that instead of a cloud price.
+                if backend.isLocal {
+                    stat("Free", "on your Mac")
+                } else {
+                    stat("≈ \(CostEstimator.formatUSD(total))", "whole-book est.")
+                }
                 if !remainingChapters.isEmpty {
                     stat(remainingTime, "approx. time left")
                 }
             }
-            Text(project.allGenerated
-                 ? "All chapters generated. It's in your Library and ready to read."
-                 : "Generate chapters one at a time — only what you generate is billed. Remaining: ≈ \(CostEstimator.formatUSD(remaining)) (incl. 20%). The book is already in your Library and usable with the chapters done so far.")
+            Text(summaryBlurb(project: project, remaining: remaining))
                 .font(.system(size: 19)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -436,10 +483,35 @@ struct ChaptersStageView: View {
     /// Start a chapter on the app-level coordinator (task 5). It owns the Task + library reload +
     /// completion toast, so dismissing this sheet doesn't cancel the work. The narrator is resolved
     /// from the project's current voice inside `start`.
+    /// The summary card's status line, worded for the active backend (free locally; billed on cloud).
+    private func summaryBlurb(project: BookProject, remaining: Double) -> LocalizedStringKey {
+        if project.allGenerated {
+            return "All chapters generated. It's in your Library and ready to read."
+        }
+        if backend.isLocal {
+            return "Generate chapters one at a time, free on your Mac. The book is already in your Library and usable with the chapters done so far."
+        }
+        return "Generate chapters one at a time — only what you generate is billed. Remaining: ≈ \(CostEstimator.formatUSD(remaining)) (incl. 20%). The book is already in your Library and usable with the chapters done so far."
+    }
+
+    /// The next-chapter explainer line, worded for the active backend — local generation is free on
+    /// the user's Mac, so it drops the cloud's per-chapter billing language.
+    private func nextChapterBlurb(isFirst: Bool) -> LocalizedStringKey {
+        if backend.isLocal {
+            return isFirst
+                ? "Generate just the first chapter to start — it renders free on your Mac. You can add the rest one at a time afterward."
+                : "Continue the book one chapter at a time. Each press generates the next chapter, free on your Mac."
+        }
+        return isFirst
+            ? "Generate just the first chapter to start — you only pay for what you generate. You can add the rest one at a time afterward."
+            : "Continue the book one chapter at a time. Each press generates the next chapter and bills only that chapter to your key."
+    }
+
     private func generate(chapterId: String) {
         guard !generation.isBusy else { return }
         generation.start(projectId: projectId, chapterId: chapterId,
-                         apiKeys: apiKeys, voices: voices, projects: projects, library: library)
+                         apiKeys: apiKeys, voices: voices, backend: backend,
+                         projects: projects, library: library)
     }
 }
 
@@ -488,9 +560,12 @@ private struct ChapterNarratorCard: View {
 
 // MARK: - One chapter row
 
-/// A chapter in the generation list: title, character count, estimated cost, status, and the
-/// Generate / Re-generate / Retry / Cancel control. While generating, shows live progress + the
-/// accumulating estimated cost from the shared `BookGenerator`.
+/// A chapter in the generation list: title, character count, estimated cost, and status. The row does
+/// NOT offer a way to generate the NEXT pending chapter — that's the headline press-and-hold's sole
+/// job (so there's exactly one generate trigger). A pending/failed row shows a passive status badge;
+/// only an already-`.done` chapter gets an action (Re-generate), and the active chapter gets Cancel.
+/// While generating, shows live progress + the accumulating estimated cost from the shared
+/// `BookGenerator`.
 private struct ChapterRow: View {
     @Environment(\.colorScheme) private var scheme
     let chapter: ProjectChapter
@@ -501,7 +576,11 @@ private struct ChapterRow: View {
     var narratorModel: String? = nil
     let isActive: Bool
     let generator: BookGenerator?
+    /// Whether the row's Re-generate action is available (an already-done chapter; false while the
+    /// coordinator is busy). Pending/failed chapters have no row action — the headline drives those.
     let canGenerate: Bool
+    /// Re-generate an already-`.done` chapter. NOT used for pending/failed (the headline handles the
+    /// next pending chapter, including a failed one, as the single hold-to-confirm generate trigger).
     let onGenerate: () -> Void
     let onCancel: () -> Void
 
@@ -542,8 +621,10 @@ private struct ChapterRow: View {
             if isActive, let generator {
                 liveProgress(generator)
             } else if chapter.status == .failed {
-                Label("Last attempt failed — Retry to try again.", systemImage: "exclamationmark.triangle.fill")
+                Label("Last attempt failed — use “Generate the next chapter” above (press and hold) to try it again.",
+                      systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 16)).foregroundStyle(Color(hex: 0xFFD479))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, 24).padding(.vertical, 18)
@@ -559,15 +640,35 @@ private struct ChapterRow: View {
         } else {
             switch chapter.status {
             case .pending:
-                IconGlassButton(system: "waveform", label: "Generate", enabled: canGenerate) { onGenerate() }
+                // No per-row Generate: the SINGLE generate trigger is the headline press-and-hold, which
+                // always targets the next pending chapter. A row only shows a passive "queued" badge so it
+                // never becomes a second one-tap path to generate the next chapter.
+                statusBadge(system: "circle.dashed", label: "Queued")
             case .failed:
-                IconGlassButton(system: "arrow.clockwise", label: "Retry", enabled: canGenerate) { onGenerate() }
+                // Likewise no per-row Retry: a failed chapter is the next pending one, so the headline's
+                // hold-to-confirm (its icon flips to a retry glyph) re-runs it. The row just flags the
+                // failure (the inline note below the row explains it).
+                statusBadge(system: "exclamationmark.triangle.fill", label: "Failed")
             case .done:
+                // Re-generate re-makes an ALREADY-finished chapter — a distinct action from "generate the
+                // next chapter", so it stays on the row.
                 IconGlassButton(system: "arrow.triangle.2.circlepath", label: "Re-generate", enabled: canGenerate) { onGenerate() }
             case .generating:
-                IconGlassButton(system: "hourglass", label: "Working", enabled: false) { }
+                statusBadge(system: "hourglass", label: "Working")
             }
         }
+    }
+
+    /// A passive, non-interactive status pill for a row whose generation isn't started here (pending /
+    /// failed / transient generating). It must NOT be a button — the only control that starts the next
+    /// chapter is the headline press-and-hold.
+    private func statusBadge(system: String, label: LocalizedStringKey) -> some View {
+        Label(label, systemImage: system)
+            .font(.system(size: 18, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 18).padding(.vertical, 12)
+            .background(scheme.controlFill, in: .capsule)
+            .overlay(Capsule().strokeBorder(scheme.hairline, lineWidth: 1))
     }
 
     private var statusIcon: some View {
@@ -644,6 +745,10 @@ struct BookDownloadView: View {
     @State private var server = UploadServer()
     @State private var fileCount = 0
     @State private var totalBytes = 0
+    /// The cleaned full-text export filename (`<Slug>_clean.txt`) when the package contains one, so the
+    /// download view can call it out explicitly. nil when the book wasn't cleaned (cloud / cleaner
+    /// unreachable) and no such file exists.
+    @State private var cleanTextName: String?
 
     var body: some View {
         ScrollView {
@@ -674,6 +779,15 @@ struct BookDownloadView: View {
                             .foregroundStyle(project.allGenerated ? Brand.accent : .secondary)
                             .padding(.top, 6).fixedSize(horizontal: false, vertical: true)
 
+                        // Call out the cleaned full-text file when the package has one, so the user
+                        // knows the repaired narrative is downloadable too (not just the audio + sync).
+                        if let cleanTextName {
+                            Label("Includes the cleaned full text “\(cleanTextName)” — the de-garbled, front-matter-trimmed narrative as plain text.",
+                                  systemImage: "doc.plaintext")
+                                .font(.system(size: 18)).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
                         Label(server.status, systemImage: "wifi")
                             .font(.system(size: 18)).foregroundStyle(.secondary)
                             .padding(.top, 2).fixedSize(horizontal: false, vertical: true)
@@ -687,10 +801,8 @@ struct BookDownloadView: View {
                 }
             }
             .frame(maxWidth: 1100, alignment: .leading).frame(maxWidth: .infinity)
-            // Reserve the footer's full footprint so the URL, "chapters included" line, status line and
-            // QR (the bottom-most content) clear the floating Done row with a clear gap.
             .padding(.horizontal, Layout.edgeH).padding(.top, 44)
-            .padding(.bottom, CreateBookSheet.footerClearance)
+            .padding(.bottom, CreateBookSheet.scrollBottomPadding)
         }
         .onAppear { startExport() }
         .onDisappear { server.stop() }
@@ -723,6 +835,10 @@ struct BookDownloadView: View {
         }
         fileCount = files.count
         totalBytes = files.values.reduce(0) { $0 + $1.count }
+        // Note the cleaned full-text export (if present) so the view can call it out by name. It's
+        // already among `files` (every folder file is served); this just surfaces it explicitly.
+        let expectedClean = BookPackageWriter.cleanTextFileName(bookTitle: project.title)
+        cleanTextName = files[expectedClean] != nil ? expectedClean : nil
         server.startDownloadMode(title: project.title, files: files, kind: .book)
     }
 }

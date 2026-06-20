@@ -6,6 +6,9 @@
 .env
 secrets/
 
+# ── Personal voice recordings — your own voice; don't publish by default ─
+*.m4a
+
 # ── macOS ──────────────────────────────────────────────────────────────
 .DS_Store
 *.swp

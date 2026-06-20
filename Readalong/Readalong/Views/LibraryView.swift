@@ -27,12 +27,10 @@ struct LibraryView: View {
     /// header / continue / grid into `.focusSection()`s so DOWN flows header → continue → books.
     @FocusState private var focus: LibraryFocus?
 
-    /// Which book tile currently holds focus, by id. While a tile is picked up we re-assert this
-    /// onto the picked-up tile after every move so focus is *locked* to it — the directional pad then
-    /// reliably drives the move (see `BookTile.onMoveCommand`) and Select can only ever hit the
-    /// picked-up tile (so it drops, never opens a neighbour). In normal browsing this just tracks the
-    /// focused tile; the engine owns it and we don't fight it.
-    @FocusState private var focusedTileId: String?
+    /// Non-nil while the press-and-hold "delete this book" confirmation popup is shown. Deletion itself
+    /// requires a deliberate hold-to-confirm inside the popup (`DeleteBookConfirmView`), so a book is
+    /// never removed by a stray press.
+    @State private var deletingBook: Book?
 
     private var currentBook: Book {
         c.book ?? store.sorted.first ?? Catalog.bundled[0]
@@ -99,6 +97,14 @@ struct LibraryView: View {
                 // Jump straight to the bookmark via the explicit resume target — this lands the
                 // reader at the saved spot WITHOUT overwriting the book's real progress.
                 openTracking(book, resumeAt: (chapter: mark.chapter, time: mark.time))
+            }
+        }
+        // Press-and-hold a book → "Remove from Library" opens this popup, where the delete itself
+        // requires a deliberate hold-to-confirm (so a stray press can never remove a book).
+        .sheet(item: $deletingBook) { book in
+            DeleteBookConfirmView(book: book) {
+                store.removeImported(book)
+                deletingBook = nil
             }
         }
         .onAppear { if launchArg("present") == "import" { showImport = true } }
@@ -170,7 +176,7 @@ struct LibraryView: View {
                                  showBookmarks: { bookmarksBook = $0 },
                                  visibleIds: visibleIds,
                                  rearrangingId: $rearrangingId,
-                                 focusedTileId: $focusedTileId)
+                                 confirmDelete: { deletingBook = $0 })
                     }
                 }
                 // Room around the focused tile's grow/glow + the picked-up lift so neither clips.
@@ -479,10 +485,8 @@ private struct BookTile: View {
     /// The id of the book currently picked up for rearranging (binding into the parent). When this
     /// equals `book.id` the tile is the one being moved; when non-nil at all every tile jiggles.
     @Binding var rearrangingId: String?
-    /// Shared focus cursor (which tile id is focused), owned by the parent's `@FocusState`. We bind
-    /// every tile to its own id and, while picked up, re-assert it onto this tile after each move so
-    /// focus stays pinned to the moving tile.
-    @FocusState.Binding var focusedTileId: String?
+    /// Ask the parent to show the hold-to-confirm delete popup for this book (from the context menu).
+    let confirmDelete: (Book) -> Void
 
     private var index: Int? { visibleIds.firstIndex(of: book.id) }
     private var bookmarks: [BookmarkStore.Bookmark] { BookmarkStore.list(for: book.id) }
@@ -497,27 +501,21 @@ private struct BookTile: View {
                                        // Vary the jiggle phase per tile (by grid position) so the
                                        // shelf wobbles organically rather than in lockstep.
                                        phase: Double((index ?? 0) % 4) * 0.05))
-            // FOCUS LOCK (the fix for "double-press to move" + "Select auto-launches a book"):
-            // while ANY tile is picked up, every OTHER tile is made non-focusable so the focus
-            // engine has nowhere to send focus but the picked-up tile. With focus pinned there,
-            // (1) each directional press has no neighbour to move to, so it falls through to
-            // `onMoveCommand` and moves the tile on the FIRST press; and (2) Select can only ever
-            // land on the picked-up tile, so it drops instead of opening whatever the pad drifted to.
-            // Bound to the shared `@FocusState` so we can re-assert focus onto this tile after a move.
-            .focusable(rearrangingId == nil || isPickedUp)
-            .focused($focusedTileId, equals: book.id)
-            // Press-and-hold Select PICKS UP the focused tile into Apple-style rearrange mode (and
-            // switches the sort to .custom so the hand order is honoured). A short Select still
-            // opens the book because a quick press doesn't satisfy the long press — same idiom used
-            // for click-and-hold throughout the app (ReaderView / TransportBar).
-            .highPriorityGesture(
-                LongPressGesture(minimumDuration: 0.5).onEnded { _ in pickUp() }
-            )
-            // While THIS tile is picked up, the directional pad MOVES it within the order instead
-            // of changing focus: left/right swap with the adjacent tile, up/down swap one row away
-            // (±7 in a 7-wide grid). Because focus is locked to this tile (see `.focusable` above),
-            // every press reaches here — a single press moves. After moving we re-pin focus to this
-            // tile by id, so it follows the tile to its new slot and the pad keeps driving it.
+            // FOCUS LOCK for rearrange — done WITHOUT touching normal-mode focus. While a tile is
+            // picked up, every OTHER tile is made non-focusable (`.focusSuppressed`), so the focus
+            // engine has nowhere to send focus but the picked-up tile: each directional press falls
+            // through to `onMoveCommand` (a single-press move) and Select can only ever land on the
+            // picked-up tile (so it drops). CRUCIAL: in NORMAL mode no focus modifier is applied at all.
+            // The previous version applied `.focusable()`/`.focused()` to the Button always, which stole
+            // focus from the Button and broke its `@Environment(\.isFocused)` highlight AND its Select
+            // action — the "no highlight on the cursor / can't drop with Select" regression. Suppressing
+            // only the *other* tiles, only *during* rearrange, keeps the Button's natural focus intact.
+            .focusSuppressed(isRearranging && !isPickedUp)
+            // While THIS tile is picked up, the directional pad MOVES it within the order instead of
+            // changing focus: left/right swap with the adjacent tile, up/down move a full row (±7 in a
+            // 7-wide grid). Focus is locked to this tile by the suppression above, so every press reaches
+            // here — one press, one move. The tile keeps its identity through the reorder, so focus
+            // follows it to its new slot automatically (no manual re-pin needed).
             .onMoveCommand { dir in
                 guard isPickedUp else { return }
                 switch dir {
@@ -527,16 +525,13 @@ private struct BookTile: View {
                 case .down:  move(by: +LibraryLayout.columns)
                 @unknown default: break
                 }
-                // Re-pin focus to this (still picked-up) tile so it follows the tile to its new slot.
-                // Deferred to the next runloop tick so it lands AFTER the grid has re-laid out the
-                // reordered tiles — setting `@FocusState` synchronously mid-reorder can be dropped.
-                let id = book.id
-                DispatchQueue.main.async { focusedTileId = id }
             }
             // Play/Pause also drops the tile (mirrors Select) so either remote button commits.
             .onPlayPauseCommand { if isPickedUp { drop() } }
-            // Press-and-hold (tvOS context menu) still surfaces artwork / bookmarks / discrete Move
-            // actions / Remove. Available outside rearrange mode (a held press there picks up).
+            // Press-and-hold (the tvOS context menu) is the entry point for Rearrange and Delete, plus
+            // artwork / bookmarks / discrete moves. The old long-press-to-pick-up gesture was REMOVED so
+            // this menu is reliably reachable on a hold — that gesture used to swallow the hold, which is
+            // why "delete on press-and-hold" never appeared. Rearrange now starts from the menu item.
             .contextMenu {
                 Button { changeArtwork(book) } label: {
                     Label("Change Artwork…", systemImage: "paintpalette")
@@ -560,7 +555,7 @@ private struct BookTile: View {
                     }
                 }
                 if book.isImported {
-                    Button(role: .destructive) { store.removeImported(book) } label: {
+                    Button(role: .destructive) { confirmDelete(book) } label: {
                         Label("Remove from Library", systemImage: "trash")
                     }
                 }
@@ -580,14 +575,13 @@ private struct BookTile: View {
         open(book)
     }
 
-    /// Enter rearrange mode with this tile lifted. Switching to .custom first makes the manual
-    /// order authoritative; the grid re-reads `store.sorted` off the resulting store change. We also
-    /// pin focus to this tile so that, the instant the other tiles drop out of the focus pool, the
-    /// engine's cursor is already on the picked-up tile (no stray re-focus of a neighbour).
+    /// Enter rearrange mode with this tile lifted (from the context menu "Rearrange"). Switching to
+    /// .custom first makes the manual order authoritative; the grid re-reads `store.sorted` off the
+    /// resulting store change. Focus is already on this tile (the menu opened from it), and the
+    /// `.focusSuppressed` lock keeps it here as the other tiles drop out of the focus pool.
     private func pickUp() {
         guard rearrangingId == nil else { return }
         LibrarySortStore.current = .custom
-        focusedTileId = book.id
         withAnimation(.easeOut(duration: 0.18)) { rearrangingId = book.id }
     }
 
@@ -707,5 +701,67 @@ private struct BookTileStyle: ButtonStyle {
                 ? .easeInOut(duration: 0.5).repeatForever(autoreverses: true).delay(phase)
                 : Layout.focusSpring
         }
+    }
+}
+
+// MARK: - Focus suppression helper
+
+private extension View {
+    /// Make a view non-focusable ONLY when `suppressed`, leaving its natural focusability otherwise.
+    /// Used to lock focus onto the picked-up tile during rearrange WITHOUT ever applying `.focusable()`
+    /// to a `Button` in normal mode — doing that steals focus from the Button and breaks both its
+    /// `@Environment(\.isFocused)` highlight and its Select action (the regression this fixes).
+    @ViewBuilder func focusSuppressed(_ suppressed: Bool) -> some View {
+        if suppressed { self.focusable(false) } else { self }
+    }
+}
+
+// MARK: - Delete confirmation popup
+
+/// The press-and-hold "remove this book" confirmation (Library). Removing an imported book deletes its
+/// package + audio from this Apple TV and can't be undone, so it's gated behind a deliberate
+/// hold-to-confirm — a single stray press can never delete a book. Back / Cancel dismisses without
+/// deleting; completing the hold calls `onDelete` (the parent removes the book and closes the popup).
+private struct DeleteBookConfirmView: View {
+    @Environment(\.dismiss) private var dismiss
+    let book: Book
+    let onDelete: () -> Void
+
+    var body: some View {
+        ZStack {
+            BackgroundBlooms()
+            VStack(alignment: .leading, spacing: 28) {
+                SheetHeader(title: "Remove “\(book.title)”?",
+                            subtitle: "This deletes the book and its audio from this Apple TV. You can't undo it.")
+
+                HStack(spacing: 24) {
+                    CoverView(book: book, width: 130, corner: 16, flat: true)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(book.title).font(.system(size: 28, weight: .bold)).foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text(book.author).font(.system(size: 20, weight: .medium)).foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                HoldToConfirmButton(title: "Hold to delete “\(book.title)”",
+                                    systemImage: "trash", holdDuration: 1.6) {
+                    onDelete()
+                }
+
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss() }
+                        .buttonStyle(.bordered).tint(Brand.accent)
+                        .font(.system(size: 24, weight: .semibold))
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: 900, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .padding(.horizontal, Layout.edgeH).padding(.top, 50).padding(.bottom, 40)
+        }
+        .onExitCommand { dismiss() }
     }
 }

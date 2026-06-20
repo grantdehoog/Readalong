@@ -184,11 +184,16 @@ final class BookGenTests: XCTestCase {
         XCTAssertEqual(cov, .ok)
     }
 
-    func testNormalizeDehyphenatesAndCollapsesBlankLines() {
+    func testNormalizeCollapsesBlankLinesAndLeavesHyphensForTheLLM() {
+        // Normalize is whitespace/line-ending tidy ONLY. Word-level repair (de-hyphenation) is the
+        // cleaning LLM's job now — so a line-break hyphen is left INTACT here for the model to judge
+        // (it knows "exam-\nple" is a broken word but "well-\nknown" is a real compound; a regex can't).
         let raw = "exam-\nple word\r\n\r\n\r\n\r\nnext"
         let n = BookSource.normalize(raw)
-        XCTAssertTrue(n.contains("example word"))
-        XCTAssertFalse(n.contains("\n\n\n"))   // 3+ blank lines collapsed
+        XCTAssertFalse(n.contains("\n\n\n"))                 // 3+ blank lines collapsed to one break
+        XCTAssertFalse(n.contains("example"), "normalize must NOT auto-join hyphens — the LLM does that")
+        XCTAssertTrue(n.contains("exam-"))                   // hyphen preserved for the cleaner
+        XCTAssertTrue(n.contains("next"))
     }
 
     func testParsePlainTextData() throws {
@@ -225,17 +230,19 @@ final class BookGenTests: XCTestCase {
         XCTAssertEqual(pkg.schema, "readalong/1")
         XCTAssertFalse(pkg.isV2)
         XCTAssertEqual(pkg.chapters.count, 2)
-        // Generated chapter references ch0.wav + ch0.sync.json; ungenerated one references neither.
+        // Generated chapter references ch0.wav + its human-readable read-along sync file
+        // (<BookSlug>_<ChapterSlug>_readalong.json); ungenerated one references neither.
+        let syncName = "generated-test-book_chapter-1_readalong.json"
         XCTAssertEqual(pkg.chapters[0].audio, "ch0.wav")
-        XCTAssertEqual(pkg.chapters[0].sync, "ch0.sync.json")
+        XCTAssertEqual(pkg.chapters[0].sync, syncName)
         XCTAssertNil(pkg.chapters[1].audio)
         XCTAssertNil(pkg.chapters[1].sync)
         // Files exist on disk.
         XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("ch0.wav").path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent("ch0.sync.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.appendingPathComponent(syncName).path))
 
         // The sync file decodes via SyncLoader with the two timed segments.
-        let (segs, dur) = SyncLoader.fromURL(folder.appendingPathComponent("ch0.sync.json"))
+        let (segs, dur) = SyncLoader.fromURL(folder.appendingPathComponent(syncName))
         XCTAssertEqual(segs.count, 2)
         XCTAssertEqual(segs[0].text, "Hello there.")
         XCTAssertEqual(dur, 1.0, accuracy: 1e-3)

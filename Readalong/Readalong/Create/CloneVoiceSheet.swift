@@ -18,10 +18,9 @@ import SwiftUI
 /// fell below the fold the remote literally couldn't reveal them ("can't scroll down to see the QR").
 /// To make them **always visible without any scroll**, the connect band (URL + QR) is a *fixed* region
 /// pinned to the top of the sheet, *outside* the `ScrollView`. The scroll body holds the name field,
-/// the read-aloud script, the record-on-TV path, status, and the enroll button. A fixed bottom
-/// `Cancel/Done` button floats over the scroll; the scroll content reserves `bottomReserve` points of
-/// bottom padding so its cards can never slide under that button (tvOS safe area ~60pt is added on top
-/// of that by the system). See `bottomReserve` for the geometry.
+/// the read-aloud script, the record-on-TV path, status, the enroll button, and finally the
+/// `Cancel/Done` action row — placed at the END of the scroll content (NOT a floating bottom bar), so
+/// it can never overlap the cards above it (the app-wide rule: action buttons go at the very end).
 struct CloneVoiceSheet: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
@@ -33,18 +32,23 @@ struct CloneVoiceSheet: View {
     @State private var recorder = VoiceRecorder()
     @State private var player = VoiceSamplePlayer()
 
-    /// A pending sample to enroll (from record or upload), so the user can name it then confirm.
+    /// A pending sample to enroll (from record or upload). As soon as one ARRIVES we kick off
+    /// enrollment automatically in the background — the user doesn't have to press a button.
     @State private var pendingSample: Data?
     @State private var pendingSource = ""        // "recording" or "upload" (for copy)
     @State private var enrolling = false
+    /// Guards against a double-enroll: set the instant we begin enrolling a given sample, cleared
+    /// when that attempt finishes (success or failure). Both the auto-enroll trigger and the manual
+    /// retry button check this so two Tasks can never run at once.
+    @State private var enrollStarted = false
     @State private var status: String?
     @State private var done: Voice?
     @State private var error: String?
 
     private var inputAvailable: Bool { VoiceRecorder.inputAvailable }
-    private var canEnroll: Bool {
-        pendingSample != nil && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !enrolling
-    }
+    /// The manual "Create cloned voice" button is a RETRY/fallback path: auto-enroll fires on arrival,
+    /// so this is only needed if that failed. Enabled when we have a sample and aren't mid-enroll.
+    private var canEnroll: Bool { pendingSample != nil && !enrolling }
 
     /// The exact passage we ask the user to read. Shown identically on the phone page (so what they
     /// read matches what they see here). Deliberately varied — calm narration, a question with feeling,
@@ -56,14 +60,8 @@ struct CloneVoiceSheet: View {
     There were three boats left at the dock, and exactly one chance to make it right.
     """
 
-    /// Bottom padding reserved at the end of the scroll content so the floating `Cancel/Done` button
-    /// (pinned to the bottom) never overlaps the last card. The button is ~88pt tall (26pt semibold
-    /// glass-prominent) and sits `Layout.edgeV` (60pt) above the safe-area bottom, so reserving
-    /// 60 + 88 + 28 breathing room keeps clear space between the final card and the button.
-    private let bottomReserve: CGFloat = Layout.edgeV + 88 + 28
-
     var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack {
             BackgroundBlooms()
 
             VStack(spacing: 0) {
@@ -92,7 +90,7 @@ struct CloneVoiceSheet: View {
                         if let done {
                             successCard(done)
                         } else {
-                            WarningNote("Clone quality depends on a clean sample: record somewhere quiet, single speaker, no music. WAV, mono, 24 kHz or higher works best.")
+                            WarningNote("Clone quality depends on a clean sample: record somewhere quiet, single speaker, no music. Accepted formats: WAV, M4A, MP3, or AAC — WAV, mono, 24 kHz or higher works best.")
 
                             // What to read — the heart of a good clone. Prominent so the user reads
                             // THIS while recording (on TV or phone).
@@ -117,35 +115,33 @@ struct CloneVoiceSheet: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
+
+                        // Final action row — at the END of the content, NOT a floating bar, so it can
+                        // never overlap the script/cards above (the user's rule: Cancel at the very end).
+                        HStack(spacing: 18) {
+                            Spacer(minLength: 0)
+                            Button(done != nil ? "Done" : "Cancel") { dismiss() }
+                                .buttonStyle(.glassProminent).tint(Brand.accent)
+                                .font(.system(size: 26, weight: .semibold))
+                        }
+                        .padding(.top, 8)
+                        .focusSection()
                     }
                     .frame(maxWidth: 1100, alignment: .leading)
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, Layout.edgeH)
                     .padding(.top, 8)
-                    .padding(.bottom, bottomReserve)   // keep the last card clear of the Done button
+                    .padding(.bottom, Layout.edgeV)
                 }
             }
-
-            // FIXED bottom action. Right-aligned, sitting Layout.edgeV above the safe-area bottom.
-            // The HStack is stretched full-width (maxWidth:.infinity) so the leading Spacer actually
-            // pushes the button to the trailing edge inside the ZStack (a bare HStack would hug its
-            // content and center it). The scroll reserves bottomReserve so content never collides here.
-            HStack {
-                Spacer()
-                Button(done != nil ? "Done" : "Cancel") { dismiss() }
-                    .buttonStyle(.glassProminent).tint(Brand.accent)
-                    .font(.system(size: 26, weight: .semibold))
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .padding(.horizontal, Layout.edgeH)
-            .padding(.bottom, Layout.edgeV)
         }
         .onExitCommand { dismiss() }
         .onAppear { server.startVoiceSampleMode() }
         .onDisappear { server.stop(); recorder.stop(); player.stop() }
-        // A WAV arriving over Wi-Fi (uploaded or recorded on the phone) becomes the pending sample.
+        // A sample arriving over Wi-Fi (uploaded or recorded on the phone) becomes the pending sample
+        // and AUTO-ENROLLS — no button press required.
         .onChange(of: server.receivedVoiceSample) { _, data in
-            if let data { pendingSample = data; pendingSource = "upload"; error = nil }
+            if let data { sampleArrived(data, from: "upload") }
         }
     }
 
@@ -228,14 +224,14 @@ struct CloneVoiceSheet: View {
     }
 
     private var recordCard: some View {
-        card(title: "Record here with a microphone", icon: "mic.fill") {
+        card(title: "Record with the remote or AirPods", icon: "mic.fill") {
             VStack(alignment: .leading, spacing: 14) {
                 if inputAvailable {
                     HStack(spacing: 18) {
                         Button {
                             toggleRecording()
                         } label: {
-                            Label(recorder.isRecording ? "Stop recording" : "Start recording",
+                            Label(recorder.isRecording ? "Stop recording" : "Record with the remote",
                                   systemImage: recorder.isRecording ? "stop.circle.fill" : "record.circle")
                         }
                         .buttonStyle(.glassProminent).tint(recorder.isRecording ? .red : Brand.accent)
@@ -246,17 +242,19 @@ struct CloneVoiceSheet: View {
                                 .font(.system(size: 20, weight: .medium)).foregroundStyle(Brand.accent)
                         }
                     }
-                    Text("Read the passage above, naturally, for about 10–30 seconds, then stop. Connected input: ready.")
+                    Text("Hold the Siri Remote close (or use connected AirPods), read the passage above naturally for about 10–30 seconds, then stop. We’ll start creating the voice automatically. Input: ready.")
                         .font(.system(size: 18)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     if let e = recorder.lastError {
                         Text(e).font(.system(size: 18)).foregroundStyle(.secondary)
                     }
                 } else {
-                    // No usable input — explain honestly and point at the phone path above.
-                    Label("No microphone is available on this Apple TV.", systemImage: "mic.slash.fill")
+                    // No usable input route right now — explain honestly and point at the phone path.
+                    // The Siri Remote mic may not be exposed as an input on every Apple TV / tvOS SDK;
+                    // AirPods are the reliable on-TV path, and the phone upload always works.
+                    Label("No microphone is available right now.", systemImage: "mic.slash.fill")
                         .font(.system(size: 22, weight: .semibold)).foregroundStyle(.primary)
-                    Text("The Apple TV has no built-in mic, and the Siri Remote’s mic can’t be used by apps. Connect AirPods to record here — or use the address above to record on your phone, which works on any Apple TV.")
+                    Text("The Apple TV has no built-in mic. Connect AirPods to record here — or use the address above to record on your phone, which works on any Apple TV. (The Siri Remote mic isn’t exposed for recording on every Apple TV.)")
                         .font(.system(size: 19)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -264,12 +262,18 @@ struct CloneVoiceSheet: View {
         }
     }
 
+    /// Shown the moment a sample arrives. Makes arrival OBVIOUS (big checkmark + "Sample received"),
+    /// reflects the auto-enroll happening in the background, and offers preview. The "Create cloned
+    /// voice" button is only a RETRY path, surfaced when auto-enroll has errored (not while it's
+    /// already running) so the user is never asked to press it in the normal flow.
     private var enrollCard: some View {
-        card(title: "Ready to clone", icon: "checkmark.seal.fill") {
+        card(title: enrolling ? "Creating your voice…" : (error == nil ? "Sample received" : "Try again"),
+             icon: enrolling ? "waveform.badge.plus" : (error == nil ? "checkmark.circle.fill" : "arrow.clockwise.circle")) {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 16) {
-                    Label("Sample captured from \(pendingSource).", systemImage: "waveform")
-                        .font(.system(size: 20, weight: .medium)).foregroundStyle(.primary)
+                    Label(arrivalHeadline, systemImage: enrolling ? "waveform" : "checkmark.seal.fill")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(error == nil ? Brand.accent : .primary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     Button {
@@ -285,17 +289,26 @@ struct CloneVoiceSheet: View {
                         .font(.system(size: 19)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Button {
-                    enroll()
-                } label: {
-                    Label(enrolling ? "Creating voice…" : "Create cloned voice",
-                          systemImage: enrolling ? "hourglass" : "waveform.badge.plus")
+                // Retry button — only when not actively enrolling AND a previous attempt failed.
+                if !enrolling, error != nil {
+                    Button {
+                        enroll()
+                    } label: {
+                        Label("Create cloned voice", systemImage: "waveform.badge.plus")
+                    }
+                    .buttonStyle(.glassProminent).tint(Brand.accent)
+                    .font(.system(size: 24, weight: .semibold))
+                    .disabled(!canEnroll)
                 }
-                .buttonStyle(.glassProminent).tint(Brand.accent)
-                .font(.system(size: 24, weight: .semibold))
-                .disabled(!canEnroll)
             }
         }
+    }
+
+    /// One-line headline for the arrival card, depending on whether enrollment is running.
+    private var arrivalHeadline: String {
+        if enrolling { return "Creating your cloned voice in the background…" }
+        if error != nil { return "Your sample is ready — tap to create the voice again." }
+        return "Sample received from \(pendingSource)."
     }
 
     private func successCard(_ voice: Voice) -> some View {
@@ -317,12 +330,12 @@ struct CloneVoiceSheet: View {
         error = nil
         if recorder.isRecording {
             recorder.stop()
-            // Give the file a moment to finalize (delegate sets recordedURL), then adopt it.
+            // Give the file a moment to finalize (delegate sets recordedURL), then adopt it and
+            // auto-enroll — same as a sample arriving over Wi-Fi.
             Task {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 if let data = recorder.recordedData() {
-                    pendingSample = data
-                    pendingSource = "recording"
+                    sampleArrived(data, from: "recording")
                 } else {
                     error = recorder.lastError ?? "Couldn’t read the recording."
                 }
@@ -339,21 +352,67 @@ struct CloneVoiceSheet: View {
         }
     }
 
+    /// A sample has arrived (phone upload, phone/browser record, or a local recording finished).
+    /// Make it obvious, stash it, and AUTO-ENROLL in the background — the user shouldn't have to
+    /// press anything. Ignores a second arrival once we already have one (so a late duplicate upload
+    /// can't restart things).
+    private func sampleArrived(_ data: Data, from source: String) {
+        guard pendingSample == nil else { return }
+        pendingSample = data
+        pendingSource = source
+        error = nil
+        enroll()                 // fire-and-forget; guarded against double-enroll inside
+    }
+
+    /// Auto-generate a sensible default voice name when the field is empty ("My voice", then
+    /// "My voice 2", "My voice 3", …) — deduped (case-insensitively) against existing voice names so
+    /// auto-enroll never collides. The user can rename later from the voices list.
+    private func defaultVoiceName() -> String {
+        let existing = Set(voices.voices.map { $0.name.lowercased() })
+        let base = "My voice"
+        if !existing.contains(base.lowercased()) { return base }
+        var n = 2
+        while existing.contains("\(base) \(n)".lowercased()) { n += 1 }
+        return "\(base) \(n)"
+    }
+
     private func enroll() {
         guard let sample = pendingSample else { return }
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        // Hard guard against a double-enroll: if one is already in flight (or we've already kicked it
+        // off for this sample), do nothing. Cleared when the attempt finishes.
+        guard !enrollStarted else { return }
+        // Use the typed name if present; otherwise auto-generate one so auto-enroll never blocks on a
+        // missing name.
+        let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = typed.isEmpty ? defaultVoiceName() : typed
+
+        enrollStarted = true
         error = nil
         enrolling = true
-        status = "Uploading your sample to DashScope and enrolling the voice…"
+        status = "Uploading your sample to DashScope and creating the voice…"
         Task {
+            // Watchdog: enrollment is a single POST (the client itself caps at ~120s with backoff). If
+            // we somehow pass well beyond that still "enrolling", surface a clear, retryable error and
+            // re-enable the controls so the UI can never get stuck spinning forever.
+            let watchdog = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 150_000_000_000)   // 150s
+                if enrolling {
+                    enrolling = false
+                    enrollStarted = false
+                    status = nil
+                    error = "Creating the voice is taking too long. Check your connection and try again."
+                }
+            }
+            defer { watchdog.cancel() }
             do {
                 let client = DashScopeClient(store: apiKeys)
-                let voiceId = try await client.enrollVoice(wavData: sample, preferredName: trimmed)
+                let voiceId = try await client.enrollVoice(wavData: sample, preferredName: finalName)
+                // Already timed out / superseded by the watchdog → don't also report success.
+                guard enrolling else { return }
                 // Save as a cloned voice, recording the VC model it's valid against (mirrors
                 // cloud_voices.py persisting voice_id + model), and cache the reference WAV as its
                 // sample so it can be previewed and later re-exported.
-                let voice = Voice(name: trimmed, kind: .cloned, providerVoiceId: voiceId,
+                let voice = Voice(name: finalName, kind: .cloned, providerVoiceId: voiceId,
                                   model: DashScopeClient.defaultVCTargetModel,
                                   designPrompt: "Cloned from a user-provided voice sample.")
                 voices.add(voice)
@@ -361,8 +420,12 @@ struct CloneVoiceSheet: View {
                 enrolling = false
                 status = nil
                 done = voice
+                // The new voice is now in VoiceStore (so it shows in the voices list). Auto-dismiss so
+                // the user is never left on a "frozen" clone screen.
+                dismiss()
             } catch {
                 enrolling = false
+                enrollStarted = false          // allow a manual retry
                 status = nil
                 self.error = (error as? DashScopeClient.DashScopeError)?.errorDescription
                     ?? error.localizedDescription

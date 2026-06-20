@@ -46,7 +46,10 @@ struct DesignVoiceSheet: View {
         .init(id: "meditative", title: "Calm & meditative", baseVoice: "Serena",
               tone: "Calm, slow, grounded",
               instruction: "Speak in a calm, slow, grounded voice with gentle, meditative pacing and long, even breaths."),
-        .init(id: "dramatic", title: "Dramatic & theatrical", baseVoice: "Ryan",
+        // Base MUST be a voice the instruct model supports (see `baseVoices`). Vincent (deep, raspy,
+        // cinematic) carries the drama; Ryan — the obvious pick — is FLASH-ONLY and 400s on the
+        // instruct model ("Voice 'Ryan' is not supported"), so it can't be a base here.
+        .init(id: "dramatic", title: "Dramatic & theatrical", baseVoice: "Vincent",
               tone: "Expressive, theatrical",
               instruction: "Speak with dramatic, theatrical expression — bold dynamics, vivid emphasis, and a storyteller's flair."),
         .init(id: "literary", title: "Warm literary narrator", baseVoice: "Ethan",
@@ -61,13 +64,19 @@ struct DesignVoiceSheet: View {
         let id: String          // the DashScope voice id (== provider voice id)
         let blurb: String
     }
+    /// CRITICAL: every base voice here MUST be one the **instruct model** supports, because a designed
+    /// voice always synthesizes on `qwen3-tts-instruct-flash` (that's the model that honors the style
+    /// `instructions`). The instruct model accepts only a SUBSET of the flash voices — Ryan, Jennifer,
+    /// Aiden and Katerina are FLASH-ONLY and return HTTP 400 "Voice '…' is not supported" on instruct,
+    /// which was the "creating a custom voice doesn't work" bug. The six below are all confirmed
+    /// instruct-capable English narrators.
     private static let baseVoices: [BaseVoiceOption] = [
-        .init(id: "Ethan",    blurb: "Warm male"),
-        .init(id: "Neil",     blurb: "Clear male"),
-        .init(id: "Ryan",     blurb: "Expressive male"),
-        .init(id: "Jennifer", blurb: "Polished female"),
-        .init(id: "Cherry",   blurb: "Bright female"),
-        .init(id: "Serena",   blurb: "Gentle female"),
+        .init(id: "Ethan",   blurb: "Warm male"),
+        .init(id: "Neil",    blurb: "Clear, news-anchor male"),
+        .init(id: "Vincent", blurb: "Deep, cinematic male"),
+        .init(id: "Maia",    blurb: "Intelligent female"),
+        .init(id: "Cherry",  blurb: "Bright female"),
+        .init(id: "Serena",  blurb: "Gentle female"),
     ]
 
     @State private var name = ""
@@ -221,28 +230,25 @@ struct DesignVoiceSheet: View {
                         }
                     }
                     .focusSection()
+
+                    // Final action row — at the END of the content, NOT a floating bar, so it can
+                    // never overlap the cards above (the user's rule: Cancel goes at the very end).
+                    HStack(spacing: 18) {
+                        Spacer(minLength: 0)
+                        Button("Cancel") { dismiss() }
+                            .buttonStyle(.bordered).tint(Brand.accent)
+                            .font(.system(size: 26, weight: .semibold))
+                        Button { save() } label: { Label("Save voice", systemImage: "checkmark") }
+                            .buttonStyle(.glassProminent).tint(Brand.accent)
+                            .font(.system(size: 26, weight: .semibold))
+                            .disabled(!canSave)
+                    }
+                    .padding(.top, 8)
+                    .focusSection()
                 }
                 .frame(maxWidth: 1100, alignment: .leading)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, Layout.edgeH).padding(.top, 44).padding(.bottom, 40)
-            }
-
-            // Bottom action bar (Save / Cancel) pinned, like the other sheets' Done row.
-            VStack {
-                Spacer()
-                HStack(spacing: 18) {
-                    Spacer()
-                    Button("Cancel") { dismiss() }
-                        .buttonStyle(.bordered).tint(Brand.accent)
-                        .font(.system(size: 26, weight: .semibold))
-                    Button {
-                        save()
-                    } label: { Label("Save voice", systemImage: "checkmark") }
-                        .buttonStyle(.glassProminent).tint(Brand.accent)
-                        .font(.system(size: 26, weight: .semibold))
-                        .disabled(!canSave)
-                }
-                .padding(.horizontal, Layout.edgeH).padding(.bottom, 40)
             }
         }
         .onExitCommand { dismiss() }

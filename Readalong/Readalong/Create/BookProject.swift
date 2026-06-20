@@ -63,14 +63,22 @@ struct BookProject: Codable, Identifiable {
     var createdAt: Date
     /// The synthesis model id recorded in the package metadata (display string).
     var modelLabel: String
+    /// The cleaned full book text (whole book, frontmatter-stripped) produced by the on-device cleaner
+    /// at import, kept so the package can export a downloadable `<Slug>_clean.txt`. nil when cleaning
+    /// didn't run (the cloud backend, or the cleaner was unreachable) — the export is then skipped.
+    /// Optional + `decodeIfPresent` (defaulting nil) so projects persisted before this field existed
+    /// still decode.
+    var cleanText: String?
 
     init(id: String = UUID().uuidString, title: String, author: String,
          voiceId: String? = nil, currentVoiceId: String? = nil, chapters: [ProjectChapter] = [],
-         modelLabel: String = "Qwen3-TTS Flash (cloud)", createdAt: Date = Date()) {
+         modelLabel: String = "Qwen3-TTS Flash (cloud)", createdAt: Date = Date(),
+         cleanText: String? = nil) {
         self.id = id; self.title = title; self.author = author
         self.voiceId = voiceId; self.currentVoiceId = currentVoiceId ?? voiceId
         self.chapters = chapters
         self.modelLabel = modelLabel; self.createdAt = createdAt
+        self.cleanText = cleanText
     }
 
     var totalChars: Int { chapters.reduce(0) { $0 + $1.chars } }

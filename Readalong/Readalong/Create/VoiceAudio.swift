@@ -14,64 +14,77 @@ import Observation
 
 /// Plays a WAV clip (the saved voice sample or a freshly synthesized test phrase). Observable so a
 /// view can show a play/stop state.
+///
+/// Latency note (the user reported previews "take so long to actually start that it is annoying"):
+/// the only slow part of audio playback is configuring + activating the shared `AVAudioSession`,
+/// which can block. Previously that happened on EVERY `play()` (off the main thread, so the UI
+/// didn't freeze, but the *sound* lagged by the activation time). These clips are tiny local
+/// files, so there's no reason for any delay. We now:
+///   * activate the session exactly ONCE (the first play), then keep it active and skip the
+///     setCategory/setActive on every subsequent play, and
+///   * decode + `prepareToPlay()` + `play()` synchronously on the main actor, so a bundled/cached
+///     WAV auditions effectively instantly.
+/// The first audition pays a tiny one-time activation cost; every one after is immediate.
 @MainActor
 @Observable
 final class VoiceSamplePlayer: NSObject, AVAudioPlayerDelegate {
     private(set) var isPlaying = false
     private var player: AVAudioPlayer?
+    /// Whether we've already activated the playback session in this process. After the first
+    /// successful activation we leave the session active and don't touch it again, so repeat
+    /// previews start with zero session overhead.
+    private var sessionReady = false
 
-    /// Serial background queue for `AVAudioSession` work. Activating the session on the main thread
-    /// can freeze the UI (Apple's own warning) — the user reported the screen frozen with no feedback
-    /// when pressing a voice to audition. So we decode the clip on the main actor (fast, and the
-    /// failure path the caller needs synchronously), set `isPlaying` for instant feedback, then hop
-    /// the (potentially blocking) session activation off-main and start the player there.
-    private let sessionQueue = DispatchQueue(label: "com.readalong.voicesample.session")
+    /// Configure + activate the shared session for playback, but only the first time. Cheap and
+    /// idempotent thereafter. Returns false only if the very first activation fails.
+    @discardableResult
+    private func ensureSession() -> Bool {
+        guard !sessionReady else { return true }
+        do {
+            let s = AVAudioSession.sharedInstance()
+            try s.setCategory(.playback)
+            try s.setActive(true)
+            sessionReady = true
+            return true
+        } catch {
+            return false
+        }
+    }
 
-    /// Play WAV bytes. Decodes synchronously (so we can return false on undecodable bytes for the
-    /// caller's friendly message) but activates the audio session OFF the main thread, so auditioning
-    /// a voice gives immediate UI feedback and never hangs. Returns false only when the bytes can't be
-    /// decoded into a player.
+    /// Play WAV bytes. Activates the session once (no-op after the first time), then decodes and
+    /// starts playback immediately — so auditioning a cached/bundled clip is effectively instant.
+    /// Returns false only when the bytes can't be decoded or the (one-time) session activation fails.
     @discardableResult
     func play(_ data: Data) -> Bool {
         stop()
+        guard ensureSession() else { return false }
         guard let p = try? AVAudioPlayer(data: data) else { return false }
         p.delegate = self
+        p.prepareToPlay()
+        guard p.play() else { return false }
         player = p
-        isPlaying = true                      // instant feedback; the UI reflects "playing" right away
-        // Activate the session off-main, then kick the player. Both `setActive` and `play()` are
-        // safe off the main thread; we only touch shared state (`isPlaying`/`player`) back on main.
-        sessionQueue.async { [weak self, weak p] in
-            do {
-                try AVAudioSession.sharedInstance().setCategory(.playback)
-                try AVAudioSession.sharedInstance().setActive(true)
-            } catch {
-                // Session couldn't activate — reflect that we're not actually playing.
-                Task { @MainActor in self?.isPlaying = false }
-                return
-            }
-            guard let p, p.prepareToPlay(), p.play() else {
-                Task { @MainActor in if self?.player === p { self?.isPlaying = false } }
-                return
-            }
-        }
+        isPlaying = true
         return true
     }
 
     /// Play a clip from a file URL (the saved sample).
     @discardableResult
     func play(url: URL) -> Bool {
-        guard let data = try? Data(contentsOf: url) else { return false }
-        return play(data)
+        stop()
+        guard ensureSession() else { return false }
+        guard let p = try? AVAudioPlayer(contentsOf: url) else { return false }
+        p.delegate = self
+        p.prepareToPlay()
+        guard p.play() else { return false }
+        player = p
+        isPlaying = true
+        return true
     }
 
     func stop() {
-        let p = player
+        player?.stop()
         player = nil
         isPlaying = false
-        // Stop on the same serial queue the play was kicked from, so a stop issued right after a
-        // play is ordered AFTER it (otherwise a still-pending background `play()` could resurrect
-        // audio after `stop()`).
-        sessionQueue.async { p?.stop() }
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -79,8 +92,20 @@ final class VoiceSamplePlayer: NSObject, AVAudioPlayerDelegate {
     }
 }
 
-/// Records a voice sample to a WAV file — only usable when an audio input is available (AirPods,
-/// etc.). Produces 24kHz/16-bit/mono PCM WAV, the format DashScope enrollment wants.
+/// Records a voice sample to a WAV file from whatever audio input tvOS exposes to the app — AirPods
+/// (or other Bluetooth mics) for sure, and the Siri Remote mic where the running SDK surfaces it as
+/// an input route. Produces 24kHz/16-bit/mono PCM WAV, the format DashScope enrollment wants.
+///
+/// tvOS honesty (kept in the UI too):
+///   * The Apple TV has no built-in mic. Recording needs `NSMicrophoneUsageDescription` in Info.plist
+///     (added) AND record permission granted AND a live input route.
+///   * AirPods / Bluetooth mics work as a normal capture input once permission is granted.
+///   * The Siri Remote mic: Apple has stated tvOS apps can capture from it for in-app voice input,
+///     but it is exposed (if at all) only as an `AVAudioSession` input route while the app holds the
+///     session active — there is NO always-on / hands-free capture, and on some SDKs/remotes it may
+///     not surface as a recordable input at all. We set the category to allow Bluetooth and attempt
+///     it; `inputAvailable` reflects the system's own answer. See the `// VERIFY ON DEVICE` note in
+///     `start()`.
 @MainActor
 @Observable
 final class VoiceRecorder: NSObject, AVAudioRecorderDelegate {
@@ -91,16 +116,25 @@ final class VoiceRecorder: NSObject, AVAudioRecorderDelegate {
 
     private var recorder: AVAudioRecorder?
 
-    /// Whether the device currently has an audio input route the app can record from. The Apple TV
-    /// has no built-in mic and the Siri Remote mic is off-limits to apps, so this is typically
-    /// false unless a Bluetooth mic (AirPods) is connected. The clone UI checks this before
-    /// offering the record path.
+    /// Whether the device currently has an audio input route the app can record from. With mic
+    /// permission granted this is true when AirPods/Bluetooth mic is connected (and, where the SDK
+    /// exposes it, the Siri Remote mic). The clone UI checks this before offering the record path and
+    /// otherwise steers to the Wi-Fi/phone upload.
+    ///
+    /// We prime the session category to `.playAndRecord` with Bluetooth allowed before asking, so a
+    /// connected AirPods input is actually counted (a bare `.playback`/inactive session can report no
+    /// input even when AirPods are present). Safe to call repeatedly.
     static var inputAvailable: Bool {
-        // `isInputAvailable` is the system's own answer to "can we capture audio right now?".
-        AVAudioSession.sharedInstance().isInputAvailable
+        let s = AVAudioSession.sharedInstance()
+        // Best-effort: ensure the route is evaluated with capture allowed. Ignore failures — we only
+        // read `isInputAvailable`, the system's own answer to "can we capture right now?".
+        // (`.defaultToSpeaker` is iOS-only / unavailable on tvOS, so we don't use it here.)
+        try? s.setCategory(.playAndRecord, options: [.allowBluetoothHFP, .allowBluetoothA2DP])
+        return s.isInputAvailable
     }
 
-    /// Ask for mic permission (no-op-friendly: completes false if recording isn't possible).
+    /// Ask for mic permission (no-op-friendly: completes false if recording isn't possible). Requires
+    /// `NSMicrophoneUsageDescription` in Info.plist — without it the system denies immediately.
     func requestPermission() async -> Bool {
         await withCheckedContinuation { cont in
             AVAudioApplication.requestRecordPermission { granted in cont.resume(returning: granted) }
@@ -108,13 +142,10 @@ final class VoiceRecorder: NSObject, AVAudioRecorderDelegate {
     }
 
     /// Begin recording to a fresh temp WAV. Returns false (and sets `lastError`) if no input is
-    /// available or the session/recorder can't start.
+    /// available or the session/recorder can't start. Assumes permission was already granted by the
+    /// caller (`requestPermission()`).
     @discardableResult
     func start() -> Bool {
-        guard Self.inputAvailable else {
-            lastError = "No microphone is available. Connect AirPods, or upload a sample over Wi-Fi."
-            return false
-        }
         stop()
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("voice-sample-\(UUID().uuidString).wav")
@@ -127,8 +158,20 @@ final class VoiceRecorder: NSObject, AVAudioRecorderDelegate {
             AVLinearPCMIsFloatKey: false,
         ]
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playAndRecord)
-            try AVAudioSession.sharedInstance().setActive(true)
+            // Configure for capture with Bluetooth (AirPods) and any remote mic the SDK exposes, then
+            // activate. The session must be active for `isInputAvailable` to reflect the live route.
+            // VERIFY ON DEVICE: whether the Siri Remote mic appears here as a usable input depends on
+            // the tvOS SDK/remote — AirPods are the reliable path; the remote may not surface at all.
+            let session = AVAudioSession.sharedInstance()
+            // `.allowBluetoothHFP` (the non-deprecated name for the old `.allowBluetooth`) admits
+            // AirPods/headset mics as a capture route. `.defaultToSpeaker` is iOS-only — not used here.
+            try session.setCategory(.playAndRecord,
+                                    options: [.allowBluetoothHFP, .allowBluetoothA2DP])
+            try session.setActive(true)
+            guard session.isInputAvailable else {
+                lastError = "No microphone is available. Connect AirPods (or use the remote mic if your Apple TV supports it), or upload a sample over Wi-Fi."
+                return false
+            }
             let r = try AVAudioRecorder(url: url, settings: settings)
             r.delegate = self
             guard r.prepareToRecord(), r.record() else {

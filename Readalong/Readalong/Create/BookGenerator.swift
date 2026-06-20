@@ -65,15 +65,24 @@ final class BookGenerator {
     /// state to the right project across sheet dismissals.
     private(set) var activeProjectId: String?
 
-    private let client: DashScopeClient
+    /// The synthesis backend — cloud (`DashScopeClient`) or local Mac (`LocalTTSClient`), behind the
+    /// `TTSEngine` seam. The whole pipeline (chunking, concurrency, retries) is identical either way;
+    /// only the bytes' origin differs. Chosen per generation by `GenerationCoordinator`.
+    private let client: any TTSEngine
     /// Cancel handle for the in-flight generation work task (type-erased so the property type
     /// doesn't depend on the work's `Success` type). Set while a chapter is generating.
     private var cancelCurrent: (() -> Void)?
 
-    init(client: DashScopeClient) { self.client = client }
+    init(client: any TTSEngine) { self.client = client }
 
     /// Per-call character cap for synthesis chunks (a touch under the chunking default to be safe).
     static let chunkCharCap = BookChunking.defaultMaxChars
+
+    /// How many chunk syntheses run CONCURRENTLY. Each chunk is an independent TTS call, so doing them
+    /// in parallel renders a chapter ~Nx faster than one-at-a-time. Capped to stay within DashScope's
+    /// per-account request-rate limit (too many in flight → 429s the retry then has to absorb); 4 is a
+    /// safe middle. A self-hosted endpoint with no such limit could raise this a lot.
+    static let maxConcurrentChunks = 4
 
     enum GenError: LocalizedError {
         case noText, cancelled, allChunksFailed
@@ -125,7 +134,8 @@ final class BookGenerator {
         }
         charsTotal = chapter.text.count
         let providerVoiceId = voice?.providerVoiceId ?? defaultVoiceProviderId
-        let voiceModel = voice?.model               // cloned voices need their VC model; presets nil
+        let voiceModel = voice?.model               // each voice carries its own model: flash (American
+                                                    // presets), voice-design (British presets), VC (clones)
         let voiceLabel = voice?.name ?? providerVoiceId
         // A designed voice carries a style directive + the instruct model; pass both so the style is
         // actually audible in the book (the client ignores `instructions` on the default flash model).
@@ -146,32 +156,61 @@ final class BookGenerator {
                     self.chunkCount = chunks.count
                 }
 
-                var wavs: [Data] = []
-                wavs.reserveCapacity(chunks.count)
-                for (i, chunk) in chunks.enumerated() {
-                    if Task.isCancelled { throw GenError.cancelled }
-                    await MainActor.run {
-                        self.phase = .synthesizing(chunk: i + 1, of: chunks.count)
-                        self.chunkIndex = i + 1
-                        // Progress weighted to synthesis (assembly/write are quick).
-                        self.progress = Double(i) / Double(chunks.count) * 0.95
+                // Synthesize chunks CONCURRENTLY (bounded), not one-at-a-time: each chunk is an
+                // independent TTS call, so a chapter renders ~Nx faster. In-flight requests are capped at
+                // `maxConcurrentChunks` (DashScope rate limits). Results arrive out of order, so we drop
+                // each into its index slot and reassemble in order afterward; the running progress + cost
+                // update as each lands (summed counters, so order doesn't matter). A chunk's terminal
+                // failure throws out of the group — cancelling the siblings — so the chapter fails exactly
+                // as the old sequential loop did, just faster on the happy path.
+                var wavSlots = [Data?](repeating: nil, count: chunks.count)
+                var completedChars = 0
+                var completedCount = 0
+                try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+                    var nextToSubmit = 0
+                    // Prime the pool up to the concurrency cap.
+                    while nextToSubmit < min(Self.maxConcurrentChunks, chunks.count) {
+                        let i = nextToSubmit, text = chunks[i]
+                        group.addTask {
+                            (i, try await self.synthesizeChunkResiliently(
+                                text: text, voice: providerVoiceId, model: voiceModel,
+                                instructions: voiceInstructions))
+                        }
+                        nextToSubmit += 1
                     }
-                    let wav = try await self.client.synthesize(text: chunk, voice: providerVoiceId,
-                                                               model: voiceModel,
-                                                               instructions: voiceInstructions)
-                    wavs.append(wav)
-                    // Running estimated cost (incl. markup) + characters synthesized so far — both read
-                    // straight off the loop, no extra work (task 2). The estimate uses the narrator's
-                    // model, so an instruct preset's audiobook narration reflects the instruct upcharge.
-                    let doneChars = chunks.prefix(i + 1).reduce(0) { $0 + $1.count }
-                    await MainActor.run {
-                        self.charsDone = doneChars
-                        self.spentUSD = CostEstimator.withMarkup(
-                            CostEstimator.estimateTTSCost(numChars: doneChars, model: voiceModel))
-                        self.progress = Double(i + 1) / Double(chunks.count) * 0.95
+                    // As each finishes: record it, advance progress, and top the pool back up.
+                    while let (i, wav) = try await group.next() {
+                        if Task.isCancelled { group.cancelAll(); throw GenError.cancelled }
+                        wavSlots[i] = wav
+                        completedChars += chunks[i].count
+                        completedCount += 1
+                        let doneChars = completedChars, done = completedCount
+                        await MainActor.run {
+                            self.phase = .synthesizing(chunk: done, of: chunks.count)
+                            self.chunkIndex = done
+                            self.charsDone = doneChars
+                            self.spentUSD = CostEstimator.withMarkup(
+                                CostEstimator.estimateTTSCost(numChars: doneChars, model: voiceModel))
+                            self.progress = Double(done) / Double(chunks.count) * 0.95
+                        }
+                        if nextToSubmit < chunks.count {
+                            let j = nextToSubmit, text = chunks[j]
+                            group.addTask {
+                                (j, try await self.synthesizeChunkResiliently(
+                                    text: text, voice: providerVoiceId, model: voiceModel,
+                                    instructions: voiceInstructions))
+                            }
+                            nextToSubmit += 1
+                        }
                     }
                 }
                 if Task.isCancelled { throw GenError.cancelled }
+                // Reassemble in chapter order. On success every slot is filled (a failed chunk throws out
+                // of the group above); guard anyway so a nil can never become a silent gap in the audio.
+                let wavs = try wavSlots.map { slot -> Data in
+                    guard let slot else { throw GenError.allChunksFailed }
+                    return slot
+                }
 
                 await MainActor.run { self.phase = .assembling; self.progress = 0.96 }
 
@@ -228,6 +267,54 @@ final class BookGenerator {
         }
     }
 
+    /// Synthesize one chunk with an extra layer of resilience ON TOP of `DashScopeClient`'s own
+    /// 429/5xx/network retries. A flaky connection can still exhaust those — the user hit a request
+    /// timeout (-1001) that killed a whole chapter and threw away the chunks already synthesized. So on
+    /// a *transient* failure (timeout/network/HTTP) we re-issue the whole call a few more times with
+    /// exponential backoff, giving a momentarily slow/overloaded server time to recover; the prior
+    /// chunks' audio is held in the caller's `wavs` array and is never lost. TERMINAL errors (missing
+    /// key, moderation/quota, bad voice, decode) won't improve on retry, so they fail fast. Cancellation
+    /// propagates immediately.
+    private func synthesizeChunkResiliently(text: String, voice: String, model: String?,
+                                            instructions: String?) async throws -> Data {
+        let maxAttempts = 4
+        var lastError: Error = GenError.allChunksFailed
+        for attempt in 0..<maxAttempts {
+            if Task.isCancelled { throw GenError.cancelled }
+            do {
+                return try await client.synthesize(text: text, voice: voice, model: model,
+                                                   instructions: instructions)
+            } catch let e as DashScopeClient.DashScopeError {
+                switch e {
+                case .missingKey, .badEndpoint, .provider, .decode, .noVoiceId:
+                    throw e                 // terminal — retrying won't help
+                case .httpStatus(let code, _):
+                    // Retry only throttling (429) / server faults (5xx). A 4xx like 401 (bad key) or
+                    // 403 ("free tier exhausted — disable free-tier-only mode") will NEVER improve on
+                    // retry, so fail fast and surface the real message immediately instead of making the
+                    // user wait through pointless retries.
+                    if code == 429 || (500...599).contains(code) { lastError = e } else { throw e }
+                case .network, .emptyAudio:
+                    lastError = e           // transient — back off and re-issue the whole call
+                }
+            } catch let e as LocalTTSClient.LocalTTSError {
+                // Local engine: a bad URL is terminal (won't fix on retry); a network blip / 5xx / empty
+                // render is transient, so back off and re-issue — the Mac may be momentarily busy or the
+                // model still warming up on the first chunk.
+                if e.isTerminal { throw e } else { lastError = e }
+            } catch is CancellationError {
+                throw GenError.cancelled
+            } catch {
+                lastError = error           // e.g. a URLSession timeout surfaced as a plain error
+            }
+            if attempt < maxAttempts - 1 {
+                let secs = 2.0 * pow(2, Double(attempt))   // 2s, 4s, 8s
+                try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+            }
+        }
+        throw lastError
+    }
+
     // MARK: - Timing assembly
 
     /// Build cumulative chapter-relative segments from each chunk's text + its **real** measured
@@ -258,13 +345,19 @@ final class BookGenerator {
                                     wav: Data, segments: [BookPackageWriter.TimedSegment],
                                     duration: Double, voiceLabel: String) throws {
         let folder = BookPackageWriter.folderURL(projectId: project.id, title: project.title)
+        // The read-along sync filenames the writer will use — computed the SAME way here so a sibling
+        // chapter's existing timing file is read back from the exact name it was written under (the
+        // names are `<BookSlug>_<ChapterSlug>_readalong.json`, collision-safe across the book).
+        let syncNames = BookPackageWriter.syncFileNames(bookTitle: project.title,
+                                                        chapterTitles: project.chapters.map { $0.title })
         let prepared: [BookPackageWriter.PreparedChapter] = project.chapters.enumerated().map { i, ch in
             if ch.id == generatedChapterId {
                 return .init(title: ch.title, wav: wav, segments: segments, duration: duration)
             }
             // Preserve a previously-generated chapter by reading its files back from disk.
             if ch.status == .done,
-               let (existingWav, existingSegs, existingDur) = readExisting(index: i, folder: folder) {
+               let (existingWav, existingSegs, existingDur) =
+                    readExisting(index: i, syncName: syncNames[i], folder: folder) {
                 return .init(title: ch.title, wav: existingWav, segments: existingSegs, duration: existingDur)
             }
             // Not generated (or files missing) → listed but empty.
@@ -273,14 +366,20 @@ final class BookGenerator {
 
         try BookPackageWriter.write(
             projectId: project.id, title: project.title, author: project.author,
-            model: project.modelLabel, voice: voiceLabel, chapters: prepared)
+            model: project.modelLabel, voice: voiceLabel, chapters: prepared,
+            // Re-supply the clean text so each chapter generation preserves the `<Slug>_clean.txt`
+            // export (the writer skips it when nil/empty, so older projects without it are unaffected).
+            cleanText: project.cleanText)
     }
 
     /// Read an already-written chapter's audio + sync back so a re-generation of a *different*
-    /// chapter doesn't drop it. Returns nil if either file is missing/unreadable.
-    nonisolated private static func readExisting(index: Int, folder: URL) -> (Data, [BookPackageWriter.TimedSegment], Double)? {
+    /// chapter doesn't drop it. `syncName` is the chapter's read-along sync filename (from
+    /// `BookPackageWriter.syncFileNames`); the audio is still `chN.wav` by index. Returns nil if either
+    /// file is missing/unreadable.
+    nonisolated private static func readExisting(index: Int, syncName: String, folder: URL)
+        -> (Data, [BookPackageWriter.TimedSegment], Double)? {
         let audioURL = folder.appendingPathComponent("ch\(index).wav")
-        let syncURL = folder.appendingPathComponent("ch\(index).sync.json")
+        let syncURL = folder.appendingPathComponent(syncName)
         guard let wav = try? Data(contentsOf: audioURL),
               let syncData = try? Data(contentsOf: syncURL),
               let obj = try? JSONSerialization.jsonObject(with: syncData) as? [String: Any] else { return nil }

@@ -290,6 +290,37 @@ enum BookSource {
         return s.isEmpty ? nil : s
     }
 
+    /// Resolve the title to auto-fill at import, in PRECEDENCE order — pure + testable so the rule the
+    /// Create sheet's `prefillMetadata` follows is verified directly:
+    ///   1. the on-device cleaner's `llmTitle` (it reads the whole, de-garbled front matter and is far
+    ///      more reliable than the regex heuristic) — when non-empty,
+    ///   2. else a confident in-text `guessTitle`,
+    ///   3. else the cleaned-up uploaded `titleFromFileName` (the dependable fallback when extraction
+    ///      garbles the title page),
+    ///   4. else a generic default.
+    /// A blank/whitespace `llmTitle` is treated as absent so it never wins over the heuristics.
+    static func resolveTitle(llmTitle: String?, text: String, fileName: String,
+                             default fallback: String = "Untitled book") -> String {
+        trimmedNonEmpty(llmTitle)
+            ?? guessTitle(fromText: text)
+            ?? titleFromFileName(fileName)
+            ?? fallback
+    }
+
+    /// Resolve the author to auto-fill at import, in PRECEDENCE order (pure + testable): the cleaner's
+    /// `llmAuthor` when non-empty, else the in-text `guessAuthor`, else nil (author is optional — the
+    /// field is left blank when nothing reads like an author). A blank/whitespace `llmAuthor` is absent.
+    static func resolveAuthor(llmAuthor: String?, text: String) -> String? {
+        trimmedNonEmpty(llmAuthor) ?? guessAuthor(fromText: text)
+    }
+
+    /// A trimmed, non-empty copy of an optional string, or nil — so a blank/whitespace value is treated
+    /// as absent throughout the metadata resolvers.
+    private static func trimmedNonEmpty(_ s: String?) -> String? {
+        guard let t = s?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        return t
+    }
+
     /// Title-case a string, keeping short joining words ("of", "the", "and"…) lowercase unless they
     /// lead. Used for cleaning a uniformly-cased filename into a readable book title.
     private static func titleCased(_ s: String) -> String {
@@ -386,15 +417,17 @@ enum BookSource {
 
     // MARK: - Normalization
 
-    /// Tidy extracted text: normalize line endings, de-hyphenate words broken across line wraps
-    /// ("exam-\nple" → "example"), drop trailing spaces, and collapse 3+ blank lines to a single
-    /// paragraph break so paragraph chunking behaves. Conservative — it never reflows real
+    /// Tidy extracted text: normalize line endings, drop trailing spaces, and collapse 3+ blank lines
+    /// to a single paragraph break so paragraph chunking behaves. Conservative — it never reflows real
     /// paragraphs into one blob (blank-line breaks are preserved).
+    ///
+    /// Deliberately does NO word-level repair. It used to glue line-break hyphens ("exam-\nple" →
+    /// "example"), but deciding whether a split is a broken word or a genuine compound ("well-\nknown"
+    /// stays "well-known") is a SYNTAX-correction judgment — left ENTIRELY to the on-device cleaning
+    /// LLM (`/v1/clean`), per the rule that only the model fixes the text. This is purely whitespace.
     static func normalize(_ raw: String) -> String {
         var s = raw.replacingOccurrences(of: "\r\n", with: "\n")
                    .replacingOccurrences(of: "\r", with: "\n")
-        // Join hyphenated line breaks: a word char, hyphen, newline, word char.
-        s = regexReplace(s, #"(\w)-\n(\w)"#, "$1$2")
         // Strip trailing spaces/tabs at line ends.
         s = regexReplace(s, #"[ \t]+\n"#, "\n")
         // Collapse 3+ consecutive newlines to exactly two (one blank line = paragraph break).

@@ -873,7 +873,7 @@ final class UploadServer {
     #msg.ok{color:var(--ok)}#msg.bad{color:var(--bad)}
     </style></head><body>
     <h1>Clone your voice</h1>
-    <p class="muted">Record the voice you want to clone (or upload a recording) — it becomes a new voice on your Apple TV.</p>
+    <p class="muted">Record the voice you want to clone right here — or upload a recording. It becomes a new voice on your Apple TV automatically.</p>
 
     <div class="card">
       <h2>Read it however you want your book to sound</h2>
@@ -884,11 +884,15 @@ final class UploadServer {
     There were three boats left at the dock, and exactly one chance to make it right.</div>
     </div>
 
-    <!-- Record-in-the-browser path. Hidden entirely if the browser can't record (no getUserMedia /
-         MediaRecorder), in which case the file picker below is the only path shown. -->
-    <div class="card" id="reccard" style="display:none">
-      <h2>Record on this phone</h2>
-      <p class="muted" style="margin:0">Tap record, read the passage above, then tap stop. Listen back before sending.</p>
+    <!-- PRIMARY path: record right here in the browser (getUserMedia + MediaRecorder). Always shown
+         (even over plain http where the mic may be blocked) so Record is the obvious first action;
+         only fully hidden if the browser lacks the recording APIs entirely. -->
+    <div class="card" id="reccard">
+      <h2>Record here — the easy way</h2>
+      <p class="muted" style="margin:0">Tap the big button, read the passage above, then tap it again to stop. Listen back, then send.</p>
+      <!-- Secure-context warning, shown UP FRONT (not only after a failed attempt) because the TV
+           serves plain http://<lan-ip> and iOS Safari often blocks the mic there. -->
+      <p class="warn" id="httpNote" style="display:none;margin-top:10px">Your browser may block recording over this local <code>http</code> address. If Record doesn’t work, use your phone’s <b>Voice Memos</b> app and upload the file below.</p>
       <div class="timer" id="timer" style="display:none">0:00</div>
       <button class="recbtn" id="rec"><span class="dot"></span><span id="recLabel">Record</span></button>
       <audio id="recPlayer" controls></audio>
@@ -899,16 +903,20 @@ final class UploadServer {
       <p class="specs"><b>Tip:</b> aim for <b>10–30 seconds</b> of clean, single-speaker speech with no music or background noise.</p>
     </div>
 
-    <!-- File-upload fallback (and the only path on browsers without MediaRecorder). -->
+    <div class="or">OR</div>
+
+    <!-- Secondary fallback: upload an existing recording (and the only path on browsers without
+         MediaRecorder). -->
     <div class="card">
-      <h2 id="fileHeading">Or upload a recording</h2>
+      <h2 id="fileHeading">Upload a recording instead</h2>
       <div id="drop">
         <h2>Drop an audio file here</h2>
         <p class="muted" style="margin:0">or tap to choose a recording</p>
-        <input id="f" type="file" accept="audio/*,.wav,.m4a,.mp3" style="display:none">
+        <input id="f" type="file" accept="audio/*,.wav,.m4a,.mp3,.aac,.caf" style="display:none">
         <audio id="player" controls></audio>
       </div>
-      <p class="specs"><b>Best results:</b> <b>WAV</b>, mono, 24&nbsp;kHz or higher. Max <b>10&nbsp;MB</b> (about 60 seconds).</p>
+      <p class="specs"><b>Accepted formats:</b> <b>WAV, M4A, MP3, or AAC</b> (also CAF). <b>WAV works best.</b> Mono, 24&nbsp;kHz or higher. Max <b>10&nbsp;MB</b> (about 60 seconds).</p>
+      <p class="muted" style="font-size:13px;margin:6px 0 0">A Voice Memos recording (<code>.m4a</code>) is fine to upload.</p>
       <p class="warn">Clone quality depends on a clean sample. Record somewhere quiet and speak naturally.</p>
       <div class="row" id="info" style="display:none"><span class="name" id="nm"></span><span class="muted" id="sz"></span></div>
       <div class="bar"><div class="fill" id="fill"></div></div>
@@ -969,24 +977,29 @@ final class UploadServer {
         fileHeading=document.getElementById('fileHeading');
     var mediaRec=null,recStream=null,recChunks=[],recBlob=null,recName='phone-recording.webm',
         tStart=0,tInt=null,recording=false;
+    var httpNote=document.getElementById('httpNote');
     var canRecord=!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia&&window.MediaRecorder);
     if(canRecord){
-      reccard.style.display='';fileHeading.textContent='Or upload a recording';
-      // Over plain http:// on a LAN, most mobile browsers block the mic (getUserMedia needs a secure
-      // context). The APIs still exist, so we keep the recorder visible but warn up front and let the
-      // user fall back to uploading. (Desktop browsers on localhost are treated as secure and work.)
-      if(window.isSecureContext===false){
-        var note=document.createElement('p');note.className='warn';note.style.marginTop='10px';
-        note.textContent='If your browser blocks the mic here (some do over a local Wi-Fi address), record with your phone’s Voice Memos app and upload the file below.';
-        reccard.appendChild(note);
-      }
+      // Recorder is the PRIMARY path and shown by default. Over plain http:// on a LAN, most mobile
+      // browsers block the mic (getUserMedia needs a secure context). The APIs still exist, so we keep
+      // the recorder visible and show the up-front note, still letting the user attempt it (desktop
+      // browsers on localhost are treated as secure and work).
+      reccard.style.display='';
+      fileHeading.textContent='Upload a recording instead';
+      if(window.isSecureContext===false&&httpNote){ httpNote.style.display='block'; }
+    }else{
+      // No MediaRecorder/getUserMedia at all → recording impossible; the file upload is the only path.
+      reccard.style.display='none';
+      fileHeading.textContent='Upload a recording';
     }
 
-    // Pick a container/extension MediaRecorder will actually produce on this browser. Safari/iOS
-    // typically yields mp4/m4a; Chrome/Firefox yield webm (sometimes ogg). The server accepts
-    // wav/m4a/mp3/aac/caf — but DashScope wants WAV, so webm/ogg/mp4 are best-effort (see caveat).
+    // Pick a container/extension MediaRecorder will actually produce on this browser. The server's
+    // upload allow-list is wav/m4a/mp3/aac/caf and enrollment wants WAV, so we PREFER those — wav if
+    // the browser can encode it, else mp4/m4a (Safari/iOS yields this) or aac — and only fall back to
+    // webm/ogg (Chrome/Firefox) as a last resort. (The most common phone here is iOS Safari, which
+    // produces .m4a — accepted.)
     function pickMime(){
-      var c=['audio/webm','audio/ogg','audio/mp4','audio/aac','audio/wav',''];
+      var c=['audio/wav','audio/mp4','audio/aac','audio/webm','audio/ogg',''];
       for(var i=0;i<c.length;i++){
         if(c[i]===''||(window.MediaRecorder&&MediaRecorder.isTypeSupported&&MediaRecorder.isTypeSupported(c[i])))return c[i];
       }

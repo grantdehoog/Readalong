@@ -19,21 +19,24 @@ struct CreateView: View {
     @State private var apiKeys = ApiKeyStore()
     @State private var voices = VoiceStore()
     @State private var bookProjects = BookProjectStore()
+    /// Which TTS backend the tab generates against. Defaults to **local** (this user's Mac) — see
+    /// `TTSBackendStore` — so the studio is reachable and books generate for free without a cloud key.
+    @State private var backend = TTSBackendStore()
 
     var body: some View {
         ZStack {
             BackgroundBlooms()
-            // `isConfigured` reads the Keychain through an observed access, so a save/clear elsewhere
-            // re-evaluates this and swaps the two states with no relaunch.
-            if apiKeys.isConfigured {
-                StudioView()
-            } else {
-                ApiKeySetupView(firstRun: true)
-            }
+            // The studio is always the entry point now: the local backend (the default) generates for
+            // free with no key, so there's nothing to set up first. The cloud key is entered on demand
+            // from the studio's "API key" row / backend card (the `ApiKeySetupView` settings sheet),
+            // never as a blocking full-screen gate — so switching to Cloud without a key can't trap the
+            // user away from the studio (and from switching back to local).
+            StudioView()
         }
         .environment(apiKeys)
         .environment(voices)
         .environment(bookProjects)
+        .environment(backend)
     }
 }
 
@@ -50,6 +53,7 @@ private struct StudioView: View {
     @Environment(ApiKeyStore.self) private var apiKeys
     @Environment(VoiceStore.self) private var voices
     @Environment(BookProjectStore.self) private var bookProjects
+    @Environment(TTSBackendStore.self) private var backend
 
     @State private var sheet: LabSheet?
 
@@ -77,10 +81,17 @@ private struct StudioView: View {
             VStack(alignment: .leading, spacing: 28) {
                 header
 
-                // Primary actions: design a new voice, or clone one. Both spend on synth/enroll, so
-                // each flow shows its own tiny cost estimate inside its sheet.
+                // Primary action: clone your own voice (spends on enroll, so the flow shows its own
+                // tiny cost estimate inside its sheet).
+                //
+                // The "Design a voice" entry point was intentionally REMOVED here: that flow couldn't
+                // actually design a bespoke voice (it only pinned a base preset + a style directive), so
+                // it's no longer reachable from the UI. The code is deliberately RETAINED for a possible
+                // future re-implementation — `DesignVoiceSheet` still exists, and the `LabSheet.design`
+                // case + its `.sheet` handler (and the DEBUG `present=design` launch-arg seam) are left
+                // in place, harmlessly unreachable. To bring the feature back, re-add an
+                // `IconGlassButton(... "Design a voice") { sheet = .design }` button here.
                 HStack(spacing: 18) {
-                    IconGlassButton(system: "wand.and.stars", label: "Design a voice") { sheet = .design }
                     IconGlassButton(system: "waveform.badge.mic", label: "Clone your voice") { sheet = .clone }
                     Spacer(minLength: 0)
                 }
@@ -99,12 +110,14 @@ private struct StudioView: View {
                     onResume: { sheet = .resumeBook($0) }
                 )
 
+                // Generation backend — this Mac (free, local, the default) vs the cloud (billed).
+                BackendSection()
+
                 // Unobtrusive key management (the setup is one-time; this is the tucked-away way to
                 // change or remove it later — never a blocking card).
                 ApiKeyManageRow { sheet = .settings }
 
-                Label("Voices and books are created on this Apple TV. Generation uses your own DashScope key — you're billed per character.",
-                      systemImage: "lock.fill")
+                Label(footerNote, systemImage: "lock.fill")
                     .font(.system(size: 22)).foregroundStyle(.secondary)
                     .padding(.top, 2)
             }
@@ -123,6 +136,20 @@ private struct StudioView: View {
             case .resumeBook(let id): CreateBookSheet(existingProjectId: id)
             }
         }
+        #if DEBUG
+        // Screenshot/UI-test seam (mirrors `launchArg("present")` in LibraryView): open a given Create
+        // sheet straight away so an automated run can capture it without remote navigation. DEBUG-only.
+        .onAppear {
+            switch launchArg("present") {
+            case "design":   sheet = .design
+            case "clone":    sheet = .clone
+            case "newbook":  sheet = .newBook
+            case "settings": sheet = .settings
+            case "download": if let v = voices.voices.first { sheet = .download(v) }
+            default:         break
+            }
+        }
+        #endif
     }
 
     private var header: some View {
@@ -132,6 +159,14 @@ private struct StudioView: View {
                 .font(.system(size: 26)).foregroundStyle(.secondary)
         }
         .padding(.bottom, 4)
+    }
+
+    /// The footer privacy/billing line — reflects the active backend so it's never misleading: local
+    /// generation is free + private on the user's Mac; cloud generation is billed to their key.
+    private var footerNote: LocalizedStringKey {
+        backend.isLocal
+            ? "Voices and books are created on this Apple TV, generated on your Mac over Wi-Fi — free, private, and offline. No cloud, no quotas."
+            : "Voices and books are created on this Apple TV. Generation uses your own DashScope key — you're billed per character."
     }
 }
 
@@ -189,6 +224,7 @@ private struct VoiceRow: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(ApiKeyStore.self) private var apiKeys
     @Environment(VoiceStore.self) private var voices
+    @Environment(TTSBackendStore.self) private var backend
     let voice: Voice
     let onRename: () -> Void
     let onDelete: () -> Void
@@ -197,6 +233,9 @@ private struct VoiceRow: View {
     @State private var player = VoiceSamplePlayer()
     @State private var busy = false
     @State private var error: String?
+    /// This session's last LOCAL render of this voice, so replays are instant without clobbering the
+    /// persisted (cloud) sample. Not persisted — it's a free, fast local preview, re-made on demand.
+    @State private var localSampleCache: Data?
 
     /// The fixed phrase used for a quick "play sample" preview synth.
     private static let samplePhrase = "Hello, this is how I sound when I read to you."
@@ -207,16 +246,19 @@ private struct VoiceRow: View {
     private var wouldSynthesize: Bool { voice.sampleURL == nil && voice.bundledSampleURL == nil }
 
     /// The secondary descriptor line under the voice name:
-    ///   * **preset**   → "Female · Gentle & soothing" (the accurate gender + tone the user wants to
-    ///     see). If a field is somehow missing on an old record, show whichever is present, else fall
-    ///     back to the kind label so the row is never blank.
+    ///   * **preset**   → just the GENDER — "Female" or "Male". Per product direction presets no longer
+    ///     show a tone/accent description (the seeds set `tone` to ""), so this is gender-only. If the
+    ///     gender is somehow missing on an old record, fall back to the kind label ("Preset") so the row
+    ///     is never blank — note the small "Preset" chip beside the name still marks it as a preset.
     ///   * **designed** → the short style summary (`tone`) if any, else the saved directive, else "Designed".
     ///   * **cloned**   → "Cloned".
     private var subtitle: String {
         switch voice.kind {
         case .preset:
-            let parts = [voice.gender, voice.tone].compactMap { $0?.isEmpty == false ? $0 : nil }
-            return parts.isEmpty ? voice.kind.label : parts.joined(separator: " · ")
+            // Gender-only. Trim so a stray whitespace-only value falls back rather than rendering blank.
+            let gender = voice.gender?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let gender, !gender.isEmpty { return gender }
+            return voice.kind.label
         case .designed:
             // Prefer the short tone summary (e.g. "Deep, authoritative documentary"); fall back to
             // the directive (older designed voices stored only the prompt) so the row's never blank.
@@ -267,7 +309,7 @@ private struct VoiceRow: View {
                 HStack(spacing: 10) {
                     Text(voice.name).font(.system(size: 24, weight: .semibold))
                         .foregroundStyle(.primary).lineLimit(1)
-                    // A small kind chip for presets so the gender + tone below isn't mistaken for a
+                    // A small kind chip for presets so the gender line below isn't mistaken for a
                     // user's own voice; designed/cloned carry their kind in the subtitle instead.
                     if voice.kind == .preset {
                         Text(voice.kind.label)
@@ -276,9 +318,9 @@ private struct VoiceRow: View {
                             .background(scheme.controlFill, in: .capsule)
                     }
                 }
-                // The accurate descriptor line. For a preset this is the gender + tone the user asked
-                // for ("Female · Gentle & soothing"); designed/cloned show their kind (+ design prompt).
-                // Same secondary color / size as before so it matches the row's typography.
+                // The descriptor line. For a preset this is just the gender ("Female" / "Male");
+                // designed/cloned show their kind (+ design prompt). Same secondary color / size as
+                // before so it matches the row's typography.
                 HStack(spacing: 10) {
                     Text(subtitle).font(.system(size: 18, weight: .medium))
                         .foregroundStyle(.secondary).lineLimit(1)
@@ -293,9 +335,10 @@ private struct VoiceRow: View {
 
             Spacer(minLength: 16)
 
-            // Cost hint ONLY when a tap would actually synth (non-preset, no saved sample and no
-            // bundled clip). Presets/clips audition free, so they show no price here.
-            if wouldSynthesize {
+            // Cost hint ONLY on the CLOUD backend when a tap would actually synth (non-preset, no saved
+            // sample and no bundled clip). Presets/clips audition free; the local backend is always free,
+            // so no price is shown there.
+            if wouldSynthesize && backend.backend == .cloud {
                 Text(CostEstimator.ttsEstimateString(numChars: Self.samplePhrase.count))
                     .font(.system(size: 16, weight: .medium)).foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -321,33 +364,58 @@ private struct VoiceRow: View {
         if player.isPlaying { player.stop(); return }
         if busy { return }
         error = nil
+
+        if backend.isLocal {
+            // LOCAL backend: audition through the Mac so the preview matches what a book will actually
+            // sound like (the matched Qwen voice), NOT the bundled cloud sample. Replay this session's
+            // cached local render instantly; otherwise synth it (free, a couple seconds on the Mac).
+            if let data = localSampleCache {
+                if !player.play(data) { error = "Couldn't play the audio." }
+                return
+            }
+            synthAndPlay()
+            return
+        }
+
+        // CLOUD backend (unchanged): saved sample → bundled preset sample → synth+cache (needs a key).
         if let url = voice.sampleURL {
             if !player.play(url: url) { error = "Couldn't play the saved sample." }
             return
         }
-        // Bundled preset sample: instant + free, no DashScope call, no key required.
         if let url = voice.bundledSampleURL {
             if !player.play(url: url) { error = "Couldn't play the sample." }
             return
         }
         guard apiKeys.isConfigured else { error = "Add your DashScope API key first."; return }
+        synthAndPlay()
+    }
+
+    /// Synthesize the fixed sample phrase via the ACTIVE backend's engine, play it, and cache it:
+    /// locally in this session (free, not persisted) or — on cloud — persisted so replays are free.
+    /// A designed voice carries a style `instructions` so its sample is synthesized WITH the style;
+    /// presets/cloned voices pass nil instructions and synth plainly. The local engine maps the voice
+    /// onto its own models (CustomVoice/VoiceDesign).
+    private func synthAndPlay() {
         busy = true
+        let isLocal = backend.isLocal
         Task {
             do {
-                let client = DashScopeClient(store: apiKeys)
-                // A designed voice carries a style `instructions` + the instruct model, so its sample
-                // is synthesized WITH the style (deep/soft/energetic …). Presets/cloned voices pass
-                // nil instructions, so they synth plainly on their own model — unchanged.
-                let wav = try await client.synthesize(text: Self.samplePhrase,
+                let engine = backend.makeEngine(apiKeys: apiKeys)
+                let wav = try await engine.synthesize(text: Self.samplePhrase,
                                                       voice: voice.providerVoiceId,
                                                       model: voice.model,
                                                       instructions: voice.instructions)
-                voices.saveSample(wav, for: voice.id)   // cache so replays are free
                 busy = false
+                if isLocal {
+                    localSampleCache = wav               // session-only; don't clobber the cloud sample
+                } else {
+                    voices.saveSample(wav, for: voice.id)   // persist so cloud replays are free
+                }
                 if !player.play(wav) { error = "Couldn't play the audio." }
             } catch {
                 busy = false
-                self.error = (error as? DashScopeClient.DashScopeError)?.errorDescription
+                self.error = (error as? LocalTTSClient.LocalTTSError)?.errorDescription
+                    ?? (error as? DashScopeClient.DashScopeError)?.errorDescription
                     ?? error.localizedDescription
             }
         }
@@ -491,6 +559,107 @@ private struct ApiKeyManageRow: View {
         .buttonStyle(RowStyle())
         .focusSection()
         .accessibilityLabel(Text("API key settings"))
+    }
+}
+
+// MARK: - Generation backend (local Mac vs cloud)
+
+/// The Create-tab card for choosing WHERE generation runs: **This Mac (local)** — free, private,
+/// offline, the default — or **Cloud (DashScope)** — billed to the user's key. For local it shows the
+/// Mac's server address (editable) and a free "Test connection" that hits `/health`; for cloud it
+/// points at the API-key row below. Styled to match the other studio sections.
+private struct BackendSection: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(ApiKeyStore.self) private var apiKeys
+    @Environment(TTSBackendStore.self) private var backend
+
+    @State private var testing = false
+    @State private var testResult: String?
+    @State private var testOK = false
+
+    var body: some View {
+        @Bindable var backend = backend
+        VStack(alignment: .leading, spacing: 18) {
+            Label("Generation backend", systemImage: "cpu")
+                .font(.system(size: 30, weight: .semibold)).foregroundStyle(.primary)
+
+            Text("Where audiobooks are generated. This Mac is free, private, and offline — keep the TTS server running while you generate. Cloud uses your DashScope key and is billed per character.")
+                .font(.system(size: 20)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            // Local / Cloud selector — two glass chips, the active one checked.
+            HStack(spacing: 14) {
+                SelectableChip(text: TTSBackend.local.label, selected: backend.backend == .local) {
+                    backend.backend = .local; testResult = nil
+                }
+                SelectableChip(text: TTSBackend.cloud.label, selected: backend.backend == .cloud) {
+                    backend.backend = .cloud; testResult = nil
+                }
+            }
+
+            if backend.backend == .local {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Mac server address")
+                        .font(.system(size: 22, weight: .semibold)).foregroundStyle(.primary)
+                    SecureishField(placeholder: "http://192.168.4.216:8123",
+                                   text: $backend.localBaseURL, secure: false)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    Button { testLocal() } label: {
+                        Label(testing ? "Testing…" : "Test connection",
+                              systemImage: testing ? "hourglass" : "antenna.radiowaves.left.and.right")
+                            .foregroundStyle(Brand.onAccent)
+                    }
+                    .buttonStyle(.bordered).tint(Brand.accent)
+                    .font(.system(size: 22, weight: .semibold))
+                    .disabled(testing)
+
+                    if let testResult {
+                        Label(testResult, systemImage: testOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 20, weight: .medium))
+                            .foregroundStyle(testOK ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(Color(hex: 0xFFD479)))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Text("On your Mac: uv run python scripts/tts_server.py --host 0.0.0.0 --port 8123")
+                        .font(.system(size: 17, design: .monospaced)).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text(apiKeys.isConfigured
+                     ? "Using your DashScope key (managed below)."
+                     : "Add your DashScope key below to generate on the cloud.")
+                    .font(.system(size: 20)).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 34).padding(.vertical, 26)
+        .background(scheme.panelFill, in: .rect(cornerRadius: 28))
+        .overlay(RoundedRectangle(cornerRadius: 28).strokeBorder(scheme.hairline, lineWidth: 1))
+        .focusSection()
+    }
+
+    /// Probe the Mac's `/health` — proves the server is reachable on the LAN. Free; no render.
+    private func testLocal() {
+        testing = true
+        testResult = nil
+        Task {
+            do {
+                let health = try await backend.makeLocalClient().health()
+                testOK = health.ok
+                let models = health.loaded.isEmpty
+                    ? "no models loaded yet — they load on first use"
+                    : "\(health.loaded.count) model(s) resident"
+                testResult = health.ok
+                    ? "Connected to your Mac — \(models)."
+                    : "Server reachable but reported not ready."
+            } catch {
+                testOK = false
+                testResult = (error as? LocalTTSClient.LocalTTSError)?.errorDescription
+                    ?? error.localizedDescription
+            }
+            testing = false
+        }
     }
 }
 

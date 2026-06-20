@@ -55,13 +55,15 @@ struct Voice: Identifiable, Codable, Hashable {
     // human-facing notes, `instructions` is what the model receives (they're the same text today).
     var instructions: String?      // style directive for the instruct model (designed voices)
     var sampleFile: String?        // basename of the saved sample WAV in samplesDir
-    // Accurate, human-readable descriptors for the built-in presets, taken from Alibaba's official
-    // qwen3-tts voice list (NOT invented — the old presets had wrong labels users noticed). Shown in
-    // the row as "Female · Gentle & soothing". Optional + decoded with `decodeIfPresent`, defaulting
-    // to nil, so voices persisted before these fields existed (and designed/cloned voices, which
-    // carry no descriptor) still decode cleanly.
+    // Human-readable descriptors for the built-in presets. Per product direction the preset row shows
+    // ONLY the gender ("Female" / "Male"), so the seeds set `tone` to an empty string and the row's
+    // subtitle renders the gender alone — `tone` is retained on the model (not removed) so a richer
+    // descriptor can be reinstated later without a schema change. Both are optional + decoded with
+    // `decodeIfPresent`, defaulting to nil, so voices persisted before these fields existed (and
+    // designed/cloned voices, which carry no preset descriptor) still decode cleanly. `tone` doubles as
+    // the optional style summary line for a *designed* voice (see `VoiceRow.subtitle`).
     var gender: String?            // "Female" / "Male" for presets; nil otherwise
-    var tone: String?              // short accurate tone, e.g. "Gentle & soothing"
+    var tone: String?              // designed-voice style summary; empty/nil for presets (gender-only row)
     var createdAt: Date
 
     init(id: String = UUID().uuidString, name: String, kind: VoiceKind,
@@ -122,14 +124,18 @@ final class VoiceStore {
     /// v3 = natural set: the instruct model elongates/slows speech ("choppy") on most voices, so only Kai
     /// (a naturally soothing voice) keeps the instruct model + audiobook instruction; the other seven
     /// render natural and smooth on the plain flash model with no instruction.
-    /// v4 = description set: every preset renders on the instruct model (`qwen3-tts-instruct-flash`)
-    /// with a short voice-DESCRIPTION instruction (e.g. "Warm male storyteller with a smooth, friendly
-    /// voice") instead of a pacing/"audiobook narrator" directive. The instruction optimizer is OFF
-    /// (`optimize_instructions = false`, see `DashScopeClient.buildSynthBody`) so the description is used
-    /// verbatim. This drops the old delivery directives entirely; the per-voice description tilts the
-    /// preset's character without the choppy elongation the old pacing prompt caused.
+    /// v4 = description set (RETIRED): every preset rendered on the instruct model with a voice-
+    /// DESCRIPTION instruction. Wrong twice over — the instruct model REJECTS several voices (Aiden,
+    /// Jennifer, Ryan all 400 with "Voice '…' is not supported"), so those presets silently broke book
+    /// renders, and on the voices it does accept the instruct model still over-paces ("choppy"). Both
+    /// verified against the live account.
+    /// v5 = clean 4-voice set: four presets, all on plain flash (Jennifer, Aiden, Maia, Kai).
+    /// v6 = US + UK set (the requested 2-American / 2-British split): Jennifer + Aiden stay American on
+    /// flash; Florence + Oliver are BRITISH voices minted via voice design (`qwen-voice-design` →
+    /// `qwen3-tts-vd-2026-01-26`) because the qwen3-tts catalog has no native British voice. Their voice
+    /// ids are account-specific — see `britishMaleVoiceId` / `britishFemaleVoiceId`.
     private static let presetsVersionKey = "create.voices.presetsSeedVersion"
-    private static let currentPresetsVersion = 4
+    private static let currentPresetsVersion = 6
 
     /// Reusable fallback voice DESCRIPTIONs for a *designed* voice that records no instruction of its
     /// own, or any other generic default narrator (these replace the role the old single
@@ -149,58 +155,47 @@ final class VoiceStore {
     /// `ApiKeyStore` uses — so the two agree; tests inject a scratch suite for isolation.
     private static let defaultNarratorKey = "create.dashscope.defaultVoice"
 
-    /// The eight curated built-in DashScope voices surfaced as ready-to-use presets. Each is an
-    /// English-capable narrator from Alibaba's official qwen3-tts voice list, with an ACCURATE gender +
-    /// tone. `name == providerVoiceId` (the API `voice`) and a bundled sample ships for each
-    /// (`preset-<lowercased id>.wav`). Stable ids so re-seeding never duplicates them. Order here is
-    /// the display order in the Voices list.
+    /// The two BRITISH narrator voices, minted via the voice-DESIGN model (`qwen-voice-design`) because
+    /// the qwen3-tts catalog has NO native British voice. These ids were created against THIS account and
+    /// are account-specific; they synthesize on `DashScopeClient.voiceDesignTTSModel`. A bundled audition
+    /// sample ships for each as `preset-<lowercased id>.wav`. If a book render ever fails for one with an
+    /// unknown-voice error, re-mint the voice (the same `qwen-voice-design` create call) and update the id.
+    static let britishMaleVoiceId = "qwen-tts-vd-britm-voice-20260620034207092-9d0c"
+    static let britishFemaleVoiceId = "qwen-tts-vd-britf-voice-20260620034219149-12ea"
+
+    /// The four curated built-in presets — two female, two male, split American / British (the requested
+    /// US+UK set). A bundled audition sample ships for each (`preset-<lowercased providerVoiceId>.wav`).
+    /// Stable seed ids so re-seeding never duplicates them. Order here is the display order.
     ///
-    /// Every preset is now `instructed: true` — all eight render on the **instruct model**
-    /// (`DashScopeClient.instructTTSModel`) using the per-voice `description` as `input.instructions`,
-    /// with the instruction optimizer turned OFF (`optimize_instructions = false`) so DashScope uses the
-    /// description's exact words. The `description` is a short natural-language voice DESCRIPTION (e.g.
-    /// "Warm male storyteller with a smooth, friendly voice") — NOT a pacing/"read like an audiobook
-    /// narrator" delivery directive (those caused the instruct model's choppy elongation and have been
-    /// dropped). The per-voice `model` + `instructions` carried on the seeded Voice are honored
-    /// end-to-end: a book render synthesizes through the recorded instruct model + description; an
-    /// audition plays the bundled WAV.
+    /// `voice` is the API voice id; `model` is the synthesis model the voice is valid on:
+    ///   * Jennifer / Aiden — real qwen3-tts catalog voices (American), on the plain **flash** model with
+    ///     no style instruction. Flash is natural (the instruct model over-paces = "choppy") and supports
+    ///     them (the instruct model 400s "not supported" for Aiden/Jennifer — that was the v4 bug).
+    ///   * Florence / Oliver — BRITISH voices designed via `qwen-voice-design`, so `voice` is an opaque
+    ///     account-specific design id and `model` is the voice-design model. Their display `name` differs
+    ///     from `voice` (the id is not human-readable).
+    /// All verified against the live account: each voice synthesizes fresh text on its recorded model.
     ///
-    /// NOTE: the bundled audition WAVs in `Resources/VoiceSamples/preset-*.wav` were rendered with the
-    /// OLD model/prompt (the flash model with no instruction, or Kai's retired audiobook directive) and
-    /// are now STALE. They need to be REGENERATED on-device with the instruct model + each voice's
-    /// `description` below so an audition matches what a book render produces. That regeneration can't be
-    /// done in this environment (no API key / no network) — it must happen on a real device with a key.
-    static let presetSeeds: [(id: String, voice: String, gender: String, tone: String, description: String, instructed: Bool)] = [
-        ("preset.jennifer", "Jennifer", "Female", "Cinematic American English — polished, clear",
-            "Polished female American narrator with a warm, cinematic voice.", true),
-        ("preset.ryan",     "Ryan",     "Male",   "Expressive & dramatic — great for fiction",
-            "Dramatic male movie-trailer narrator with a deep, cinematic voice.", true),
-        ("preset.neil",     "Neil",     "Male",   "Clear, news-anchor voice",
-            "Authoritative male documentary narrator with a deep, steady voice.", true),
-        ("preset.ethan",    "Ethan",    "Male",   "Warm & energetic",
-            "Warm male storyteller with a smooth, friendly voice.", true),
-        ("preset.maia",     "Maia",     "Female", "Intelligent & gentle",
-            "Intelligent female British narrator with a clear, elegant voice.", true),
-        ("preset.serena",   "Serena",   "Female", "Gentle & soft",
-            "Gentle female narrator with a soft, warm voice.", true),
-        ("preset.cherry",   "Cherry",   "Female", "Friendly & bright",
-            "Bright, friendly female narrator with a clear, expressive voice.", true),
-        ("preset.kai",      "Kai",      "Male",   "Calm, soothing audiobook narration",
-            "Calm male narrator with a deep, soft, soothing voice.", true),
+    /// `tone` is intentionally EMPTY ("") for every preset: per product direction the preset rows show
+    /// only the gender ("Female" / "Male"), not a tone/accent description. The field is kept in the tuple
+    /// (rather than removed) so the descriptor can be reinstated later without reshaping the seed, and so
+    /// `makePresetVoice` keeps passing it straight through to `Voice.tone`. `VoiceRow.subtitle` renders a
+    /// preset as just its `gender`, so an empty `tone` here is the source of that behavior — do not put
+    /// accent/tone text back here unless you also intend it to appear in the row.
+    static let presetSeeds: [(id: String, name: String, voice: String, gender: String, tone: String, model: String)] = [
+        ("preset.jennifer", "Jennifer", "Jennifer",              "Female", "",  DashScopeClient.defaultTTSModel),
+        ("preset.florence", "Florence", britishFemaleVoiceId,    "Female", "",  DashScopeClient.voiceDesignTTSModel),
+        ("preset.aiden",    "Aiden",    "Aiden",                 "Male",   "",  DashScopeClient.defaultTTSModel),
+        ("preset.oliver",   "Oliver",   britishMaleVoiceId,      "Male",   "",  DashScopeClient.voiceDesignTTSModel),
     ]
 
-    /// Build a `Voice` from one preset seed. Every preset is now `instructed`, so each is pinned to the
-    /// instruct model (`DashScopeClient.instructTTSModel`) and carries its per-voice `description` as
-    /// `instructions` (a short voice DESCRIPTION, not a pacing directive). `buildSynthBody` sends that
-    /// description with the optimizer off, so the model hears the exact words. Presets audition from
-    /// their bundled WAV; the model/instruction drive a later book render. `name == providerVoiceId` so
-    /// the API voice id and the display name agree. (The `instructed` flag is retained on the tuple so a
-    /// future preset could opt back out to the plain flash model with no description.)
-    private static func makePresetVoice(_ seed: (id: String, voice: String, gender: String, tone: String, description: String, instructed: Bool)) -> Voice {
-        Voice(id: seed.id, name: seed.voice, kind: .preset, providerVoiceId: seed.voice,
-              model: seed.instructed ? DashScopeClient.instructTTSModel : DashScopeClient.defaultTTSModel,
-              instructions: seed.instructed ? seed.description : nil,
-              gender: seed.gender, tone: seed.tone)
+    /// Build a `Voice` from one preset seed. The seed carries an explicit `model` (flash for the American
+    /// voices, the voice-design model for the British ones) and a display `name` that may differ from the
+    /// API `voice` id (the British design ids aren't human-readable). No style instruction — presets read
+    /// in their natural voice. An audition plays the bundled WAV; the `model` drives a later book render.
+    private static func makePresetVoice(_ seed: (id: String, name: String, voice: String, gender: String, tone: String, model: String)) -> Voice {
+        Voice(id: seed.id, name: seed.name, kind: .preset, providerVoiceId: seed.voice,
+              model: seed.model, gender: seed.gender, tone: seed.tone)
     }
 
     /// Where sample WAVs live. Caches is the only persistently-writable location on tvOS

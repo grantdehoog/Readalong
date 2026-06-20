@@ -64,8 +64,22 @@ enum BookPackageWriter {
     }
 
     /// Write (or rewrite) the whole package: the manifest + every *generated* chapter's `chN.wav`
-    /// and `chN.sync.json`. Ungenerated chapters are listed in the manifest (so titles/order are
-    /// preserved and the book reads as "in progress") but carry no `audio`/`sync` refs.
+    /// and its read-along sync file, plus (optionally) the cleaned full-text export. Ungenerated
+    /// chapters are listed in the manifest (so titles/order are preserved and the book reads as
+    /// "in progress") but carry no `audio`/`sync` refs.
+    ///
+    /// **Per-chapter sync filename:** each generated chapter's timing file is named
+    /// `<BookSlug>_<ChapterSlug>_readalong.json` (e.g. `the-dying-detective_chapter-1_readalong.json`)
+    /// — human-readable, per the brief — and the manifest's `sync` field is set to that exact name so
+    /// the Library loader (which reads `sync:` verbatim) finds it. Two chapters with the same title get
+    /// the index appended to keep names unique (`…_chapter_1_readalong.json`, `…_chapter_2_…`). The
+    /// per-book MANIFEST itself stays named exactly `readalong.json` — `ImportedBooks.loadAll()` scans
+    /// folders for that filename to discover packages, so renaming it would break discovery. Audio stays
+    /// `chN.wav`.
+    ///
+    /// **Clean-text export:** when `cleanText` is non-nil/non-empty it's written as
+    /// `<BookSlug>_clean.txt` so the Download stage can offer the repaired full text (the package's
+    /// download server serves every file in the folder). Passing nil leaves any prior export untouched.
     ///
     /// Idempotent and crash-safe per chapter: each chapter's files are written atomically; a chapter
     /// that fails to encode is left out rather than corrupting the manifest. The manifest is written
@@ -74,7 +88,7 @@ enum BookPackageWriter {
     @discardableResult
     static func write(projectId: String, title: String, author: String,
                       model: String, voice: String, accentHex: UInt32 = 0x65D1FF,
-                      chapters: [PreparedChapter]) throws -> URL {
+                      chapters: [PreparedChapter], cleanText: String? = nil) throws -> URL {
         guard !chapters.isEmpty else { throw WriteError.noChapters }
         let fm = FileManager.default
         let folder = folderURL(projectId: projectId, title: title)
@@ -84,10 +98,14 @@ enum BookPackageWriter {
             throw WriteError.write(error.localizedDescription)
         }
 
+        // Resolve every chapter's read-along sync filename once (collision-safe across the whole book),
+        // so the names written to disk and recorded in the manifest always agree.
+        let syncNames = syncFileNames(bookTitle: title, chapterTitles: chapters.map { $0.title })
+
         var manifestChapters: [ReadalongPackage.Chap] = []
         for (i, ch) in chapters.enumerated() {
             let audioName = "ch\(i).wav"
-            let syncName = "ch\(i).sync.json"
+            let syncName = syncNames[i]
             let audioURL = folder.appendingPathComponent(audioName)
             let syncURL = folder.appendingPathComponent(syncName)
 
@@ -118,6 +136,13 @@ enum BookPackageWriter {
             }
         }
 
+        // The cleaned full-text export (best-effort, additive): write it when supplied. A failure here
+        // must not fail the whole package write — the audio/sync are what matter — so it's swallowed.
+        if let cleanText, !cleanText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let exportURL = folder.appendingPathComponent(cleanTextFileName(bookTitle: title))
+            try? Data(cleanText.utf8).write(to: exportURL, options: .atomic)
+        }
+
         let pkg = ReadalongPackage(
             schema: "readalong/1", title: title, author: author,
             model: model, voice: voice, accent: hexString(accentHex),
@@ -127,12 +152,38 @@ enum BookPackageWriter {
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try enc.encode(pkg)
+            // The manifest is ALWAYS `readalong.json` — `ImportedBooks.loadAll()` discovers packages by
+            // this exact filename, so it must never be renamed (only the per-chapter sync files are).
             try data.write(to: folder.appendingPathComponent("readalong.json"), options: .atomic)
         } catch {
             throw WriteError.write(error.localizedDescription)
         }
         return folder
     }
+
+    // MARK: - File naming (pure — unit-tested)
+
+    /// The per-chapter read-along sync filenames for a whole book, indexed to match `chapterTitles`.
+    /// Each is `<BookSlug>_<ChapterSlug>_readalong.json`; duplicate names (two chapters that slug to the
+    /// same thing — e.g. identical titles, or titles that differ only in punctuation) get the 1-based
+    /// chapter index appended (`…_2_readalong.json`) so every file is unique within the package. Pure +
+    /// `static` so `BookGenerator.persist` can compute the SAME names when reading sibling chapters back,
+    /// and so it's unit-testable. `bookSlug` is computed once and shared across chapters.
+    static func syncFileNames(bookTitle: String, chapterTitles: [String]) -> [String] {
+        let bookSlug = slug(bookTitle)
+        var used = Set<String>()
+        return chapterTitles.enumerated().map { i, chapTitle in
+            let base = "\(bookSlug)_\(slug(chapTitle))_readalong.json"
+            // Unique base → use it; a collision → disambiguate with the 1-based chapter index.
+            if used.insert(base).inserted { return base }
+            let indexed = "\(bookSlug)_\(slug(chapTitle))_\(i + 1)_readalong.json"
+            used.insert(indexed)
+            return indexed
+        }
+    }
+
+    /// The downloadable clean-text export filename for a book: `<BookSlug>_clean.txt`.
+    static func cleanTextFileName(bookTitle: String) -> String { "\(slug(bookTitle))_clean.txt" }
 
     /// Encode a chapter's segments to the `sync.json` shape `SyncLoader.fromURL` decodes:
     /// `{ "duration": <s>, "segments": [ { "start","end","text" }, … ] }`. Times are chapter-relative

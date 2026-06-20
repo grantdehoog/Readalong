@@ -72,42 +72,36 @@ final class CreateTests: XCTestCase {
         XCTAssertTrue(s.contains("incl. 20%"), s)
     }
 
-    /// Every preset now seeds with the instruct model + its own per-voice DESCRIPTION (not a pacing
-    /// directive), and synthesizes with the optimizer OFF so the description is used verbatim. This is
-    /// the per-voice model/instruction the BookGenerator passes into `synthesize` for ALL voices; Kai
-    /// and Jennifer carry DIFFERENT descriptions, proving each is its own.
+    /// No preset uses the instruct model or carries a style instruction. This is deliberate and load-
+    /// bearing: the instruct model 400s "Voice '…' is not supported" for Aiden/Jennifer (verified against
+    /// the live account) and over-paces the rest. The American voices render on flash; the British voices
+    /// (designed via voice-design) render on the voice-design model. Confirms the per-voice model the
+    /// BookGenerator passes into `synthesize`, and that no preset sends style fields.
     @MainActor
-    func testEveryPresetBuildsInstructSynthBodyWithItsDescriptionVerbatim() throws {
+    func testPresetModelsAreFlashOrVoiceDesignNeverInstruct() throws {
         let (_, restore) = freshVoiceSuite()
         defer { restore() }
         let store = VoiceStore()
-        let kai = try XCTUnwrap(store.voices.first { $0.providerVoiceId == "Kai" })
-        let jennifer = try XCTUnwrap(store.voices.first { $0.providerVoiceId == "Jennifer" })
-
-        // Kai → instruct model + its own description, optimizer off.
-        let kaiBody = DashScopeClient.buildSynthBody(text: "A line.", voice: kai.providerVoiceId,
-                                                     model: kai.model, instructions: kai.instructions)
-        XCTAssertEqual(kaiBody["model"] as? String, DashScopeClient.instructTTSModel)
-        let kaiInput = try XCTUnwrap(kaiBody["input"] as? [String: Any])
-        XCTAssertEqual(kaiInput["instructions"] as? String, kai.instructions)
-        XCTAssertFalse((kai.instructions ?? "").isEmpty)
-        XCTAssertEqual(kaiInput["optimize_instructions"] as? Bool, false)
-
-        // Jennifer → also the instruct model + her own (different) description, optimizer off.
-        let jenBody = DashScopeClient.buildSynthBody(text: "A line.", voice: jennifer.providerVoiceId,
-                                                     model: jennifer.model, instructions: jennifer.instructions)
-        XCTAssertEqual(jenBody["model"] as? String, DashScopeClient.instructTTSModel)
-        let jenInput = try XCTUnwrap(jenBody["input"] as? [String: Any])
-        XCTAssertEqual(jenInput["instructions"] as? String, jennifer.instructions)
-        XCTAssertFalse((jennifer.instructions ?? "").isEmpty)
-        XCTAssertEqual(jenInput["optimize_instructions"] as? Bool, false)
-
-        // The descriptions are per-voice, not a single shared directive.
-        XCTAssertNotEqual(kai.instructions, jennifer.instructions)
+        let presets = store.voices.filter { $0.kind == .preset }
+        XCTAssertFalse(presets.isEmpty)
+        for p in presets {
+            XCTAssertNotEqual(p.model, DashScopeClient.instructTTSModel, "\(p.name) must not use the instruct model")
+            XCTAssertNil(p.instructions, "\(p.name) should carry no style instruction")
+            let body = DashScopeClient.buildSynthBody(text: "A line.", voice: p.providerVoiceId, model: p.model)
+            let input = try XCTUnwrap(body["input"] as? [String: Any])
+            XCTAssertNil(input["instructions"])
+            XCTAssertNil(input["optimize_instructions"])
+        }
+        // American voices on flash; British (designed) on the voice-design model.
+        let byName = Dictionary(presets.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        XCTAssertEqual(byName["Jennifer"]?.model, DashScopeClient.defaultTTSModel)
+        XCTAssertEqual(byName["Aiden"]?.model, DashScopeClient.defaultTTSModel)
+        XCTAssertEqual(byName["Florence"]?.model, DashScopeClient.voiceDesignTTSModel)
+        XCTAssertEqual(byName["Oliver"]?.model, DashScopeClient.voiceDesignTTSModel)
     }
 
     /// Every seeded preset resolves to a BUNDLED audition sample (`preset-<lowercased id>.wav`) so
-    /// auditioning a preset plays instantly/free — confirms the 8 ids map to shipped files (task 5).
+    /// auditioning a preset plays instantly/free — confirms the four ids map to shipped files.
     @MainActor
     func testEverySeededPresetResolvesToABundledSample() {
         let (_, restore) = freshVoiceSuite()
@@ -258,38 +252,32 @@ final class CreateTests: XCTestCase {
     }
 
     @MainActor
-    func testVoiceStoreSeedsEightCuratedPresetsAndCRUD() {
+    func testVoiceStoreSeedsFourCuratedPresetsAndCRUD() {
         let (_, restore) = freshVoiceSuite()
         defer { restore() }
 
         let store = VoiceStore()
-        // The eight curated presets are seeded, each with the right provider id + non-empty gender/tone.
+        // The four curated presets are seeded (2 female, 2 male), American + British, in display order.
         let presets = store.voices.filter { $0.kind == .preset }
-        XCTAssertEqual(presets.count, 8)
-        let expected = ["Jennifer", "Ryan", "Neil", "Ethan", "Maia", "Serena", "Cherry", "Kai"]
-        XCTAssertEqual(presets.map(\.providerVoiceId), expected)   // also pins display order
+        XCTAssertEqual(presets.count, 4)
+        XCTAssertEqual(presets.map(\.name), ["Jennifer", "Florence", "Aiden", "Oliver"])  // display order
         for p in presets {
-            XCTAssertEqual(p.name, p.providerVoiceId)              // name == API voice id
             XCTAssertFalse((p.gender ?? "").isEmpty, "\(p.name) missing gender")
-            XCTAssertFalse((p.tone ?? "").isEmpty, "\(p.name) missing tone")
-            XCTAssertNotNil(p.model)                              // self-describing synthesis model
+            // tone is intentionally empty for presets now (rows show gender only) — no tone assertion.
+            XCTAssertNotEqual(p.model, DashScopeClient.instructTTSModel, "\(p.name) must not use instruct")
+            XCTAssertNil(p.instructions, "\(p.name) should carry no style instruction")
         }
+        // The British presets are designed voices: opaque account-specific id, voice-design model, and a
+        // human display name that differs from the id.
+        let florence = try! XCTUnwrap(presets.first { $0.name == "Florence" })
+        XCTAssertEqual(florence.providerVoiceId, VoiceStore.britishFemaleVoiceId)
+        XCTAssertEqual(florence.model, DashScopeClient.voiceDesignTTSModel)
+        XCTAssertNotEqual(florence.name, florence.providerVoiceId)
 
-        // Every preset now renders on the INSTRUCT model with its own non-empty voice DESCRIPTION as
-        // the instruction (a short natural-language description, not a pacing directive). No preset is
-        // on the plain flash model anymore, and no two presets share the same description.
-        var seenDescriptions = Set<String>()
-        for name in ["Jennifer", "Ryan", "Neil", "Ethan", "Maia", "Serena", "Cherry", "Kai"] {
-            let v = try! XCTUnwrap(presets.first { $0.providerVoiceId == name })
-            XCTAssertEqual(v.model, DashScopeClient.instructTTSModel, "\(name) should use the instruct model")
-            let desc = try! XCTUnwrap(v.instructions, "\(name) should carry a voice-description instruction")
-            XCTAssertFalse(desc.isEmpty, "\(name)'s description should be non-empty")
-            XCTAssertTrue(seenDescriptions.insert(desc).inserted, "\(name)'s description should be unique")
-        }
-
-        // The retired presets are gone (old invented-label set + the v1 ones swapped out in v2).
-        for retired in ["Chelsie", "Vincent", "Aiden", "Katerina"] {
-            XCTAssertFalse(store.voices.contains { $0.providerVoiceId == retired }, "\(retired) should be retired")
+        // Voices swapped out of the preset set are no longer seeded as presets.
+        for retired in ["Chelsie", "Vincent", "Ryan", "Ethan", "Neil", "Serena", "Cherry", "Maia", "Kai", "Katerina"] {
+            XCTAssertFalse(store.voices.contains { $0.kind == .preset && $0.providerVoiceId == retired },
+                           "\(retired) should not be a preset")
         }
 
         // Add a designed voice, rename it, then delete it.
@@ -304,11 +292,11 @@ final class CreateTests: XCTestCase {
 
         // Re-seeding (new instance on same suite, now at the current version) doesn't duplicate presets.
         let store2 = VoiceStore()
-        XCTAssertEqual(store2.voices.filter { $0.kind == .preset }.count, 8)
+        XCTAssertEqual(store2.voices.filter { $0.kind == .preset }.count, 4)
     }
 
     /// Migration: a user already on the OLD presets (Ethan/Cherry/Serena/Chelsie/Vincent) plus their
-    /// own designed + cloned voices. On load the preset set is REPLACED by the curated eight, the
+    /// own designed + cloned voices. On load the preset set is REPLACED by the curated four, the
     /// designed/cloned voices survive untouched, and nothing is duplicated.
     @MainActor
     func testMigrationReplacesOldPresetsButKeepsDesignedAndCloned() {
@@ -332,10 +320,10 @@ final class CreateTests: XCTestCase {
         VoiceStore._setPresetsVersionForTesting(0)   // simulate the pre-migration marker
 
         let store = VoiceStore()
-        // Presets are now exactly the curated eight (old ones, incl. Chelsie/Vincent, removed).
+        // Presets are now exactly the curated four (old ones, incl. Chelsie/Vincent, removed).
         let presets = store.voices.filter { $0.kind == .preset }
-        XCTAssertEqual(Set(presets.map(\.providerVoiceId)),
-                       ["Jennifer", "Ryan", "Neil", "Ethan", "Maia", "Serena", "Cherry", "Kai"])
+        XCTAssertEqual(Set(presets.map(\.name)),
+                       ["Jennifer", "Florence", "Aiden", "Oliver"])
         // The user's own voices are preserved (by id), not duplicated.
         XCTAssertNotNil(store.voice(id: myDesigned.id))
         XCTAssertNotNil(store.voice(id: myCloned.id))
@@ -343,36 +331,36 @@ final class CreateTests: XCTestCase {
         XCTAssertEqual(store.voices.filter { $0.kind == .cloned }.count, 1)
         // No duplicate presets after migration + a second construction.
         let store2 = VoiceStore()
-        XCTAssertEqual(store2.voices.filter { $0.kind == .preset }.count, 8)
+        XCTAssertEqual(store2.voices.filter { $0.kind == .preset }.count, 4)
     }
 
-    /// A persisted default narrator pointing at a now-removed preset (Aiden, retired in the v2
-    /// audiobook set) is reconciled to a present preset (Jennifer) by the migration; a default that
-    /// still resolves (Ethan) is left alone.
+    /// A persisted default narrator pointing at a now-removed preset (Ryan, dropped from the v5 set) is
+    /// reconciled to a present preset (Jennifer) by the migration; a default that still resolves to a
+    /// current preset (Maia) is left alone.
     @MainActor
     func testMigrationReconcilesDanglingDefaultNarrator() {
-        // Case 1: default pointed at a retired preset → falls back to the first present preset (Jennifer).
+        // Case 1: default pointed at a removed preset → falls back to the first present preset (Jennifer).
         do {
             let (suite, restore) = freshVoiceSuite()
             defer { restore() }
-            suite.set("Aiden", forKey: "create.dashscope.defaultVoice")   // a v1 preset retired in v2
+            suite.set("Ryan", forKey: "create.dashscope.defaultVoice")    // a preset dropped in v5
             VoiceStore._setPresetsVersionForTesting(1)                     // simulate upgrading from v1
 
             let store = VoiceStore()
             let resolved = suite.string(forKey: "create.dashscope.defaultVoice")
-            XCTAssertNotEqual(resolved, "Aiden")                       // no longer dangling
+            XCTAssertNotEqual(resolved, "Ryan")                        // no longer dangling
             XCTAssertEqual(resolved, "Jennifer")                       // falls back to the first preset
             XCTAssertTrue(store.voices.contains { $0.providerVoiceId == resolved })  // points at a real voice
         }
-        // Case 2: default still resolves (Ethan survives the curation) → untouched.
+        // Case 2: default still resolves (Aiden is a current preset) → untouched.
         do {
             let (suite, restore) = freshVoiceSuite()
             defer { restore() }
-            suite.set("Ethan", forKey: "create.dashscope.defaultVoice")
+            suite.set("Aiden", forKey: "create.dashscope.defaultVoice")
             VoiceStore._setPresetsVersionForTesting(1)
 
             _ = VoiceStore()
-            XCTAssertEqual(suite.string(forKey: "create.dashscope.defaultVoice"), "Ethan")
+            XCTAssertEqual(suite.string(forKey: "create.dashscope.defaultVoice"), "Aiden")
         }
     }
 
@@ -562,5 +550,356 @@ final class CreateTests: XCTestCase {
         XCTAssertEqual(m.body, manifest)
         XCTAssertTrue(m.contentType.hasPrefix("application/json"))
         server.stop()
+    }
+
+    // MARK: - Local TTS backend (this Mac) — mapping, request shape, defaults
+
+    /// A fresh scratch suite for `TTSBackendStore`, restored on `defer` (mirrors `freshVoiceSuite`).
+    @MainActor
+    private func freshBackendSuite() -> (UserDefaults, () -> Void) {
+        let name = "create.ttsbackend.tests.\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: name)!
+        let prev = TTSBackendStore.defaults
+        TTSBackendStore.defaults = suite
+        return (suite, { TTSBackendStore.defaults = prev; suite.removePersistentDomain(forName: name) })
+    }
+
+    /// The backend store defaults to LOCAL (the cloud free tier is exhausted) pointed at the dev Mac,
+    /// and persists a switch to cloud.
+    @MainActor
+    func testBackendStoreDefaultsToLocalAndPersists() {
+        let (_, restore) = freshBackendSuite()
+        defer { restore() }
+
+        let store = TTSBackendStore()
+        XCTAssertEqual(store.backend, .local, "should default to local generation")
+        XCTAssertTrue(store.isLocal)
+        XCTAssertEqual(store.localBaseURL, TTSBackendStore.defaultLocalBaseURL)
+
+        store.backend = .cloud
+        // A second store reads the persisted value back.
+        XCTAssertEqual(TTSBackendStore().backend, .cloud)
+    }
+
+    /// The local URL is normalized (trailing slash trimmed) so endpoint builders can append a path.
+    @MainActor
+    func testBackendStoreNormalizesLocalURL() {
+        let (_, restore) = freshBackendSuite()
+        defer { restore() }
+        let store = TTSBackendStore()
+        store.localBaseURL = "http://10.0.0.5:8123/"
+        XCTAssertEqual(store.localBaseURL, "http://10.0.0.5:8123")
+    }
+
+    /// The American presets map to CustomVoice fixed speakers (consistent timbre, no instruct/seed);
+    /// the British presets map to VoiceDesign with the matching British description + a stable seed.
+    @MainActor
+    func testLocalVoiceMappingForPresets() {
+        // Jennifer (US female) → CustomVoice / serena.
+        let jen = LocalTTSClient.mapVoice(providerVoiceId: "Jennifer", instructions: nil)
+        XCTAssertEqual(jen.model, "customvoice")
+        XCTAssertEqual(jen.speaker, "serena")
+        XCTAssertNil(jen.instruct)
+        XCTAssertNil(jen.seed)
+
+        // Aiden (US male) → CustomVoice / aiden.
+        let aiden = LocalTTSClient.mapVoice(providerVoiceId: "Aiden", instructions: nil)
+        XCTAssertEqual(aiden.model, "customvoice")
+        XCTAssertEqual(aiden.speaker, "aiden")
+
+        // Oliver (UK male, a design id) → VoiceDesign + British-male description + stable seed.
+        let oliver = LocalTTSClient.mapVoice(providerVoiceId: VoiceStore.britishMaleVoiceId, instructions: nil)
+        XCTAssertEqual(oliver.model, "voicedesign")
+        XCTAssertNil(oliver.speaker)
+        XCTAssertEqual(oliver.instruct, VoiceStore.defaultMaleNarratorDescription)
+        XCTAssertEqual(oliver.seed, LocalTTSClient.stableSeed(VoiceStore.defaultMaleNarratorDescription))
+
+        // Florence (UK female) → VoiceDesign + British-female description + stable seed.
+        let florence = LocalTTSClient.mapVoice(providerVoiceId: VoiceStore.britishFemaleVoiceId, instructions: nil)
+        XCTAssertEqual(florence.model, "voicedesign")
+        XCTAssertEqual(florence.instruct, VoiceStore.defaultFemaleNarratorDescription)
+        XCTAssertNotNil(florence.seed)
+    }
+
+    /// A user's DESIGNED voice carries a style directive whose `providerVoiceId` is a base-preset name
+    /// (e.g. "Aiden"); it must route to VoiceDesign WITH the directive — not be captured by the American
+    /// CustomVoice map — so the designed style is actually heard. A consistent seed pins it across chunks.
+    @MainActor
+    func testLocalDesignedVoiceUsesVoiceDesignWithItsInstruction() {
+        let directive = "Speak slowly in a deep, resonant documentary-narrator voice."
+        let mapped = LocalTTSClient.mapVoice(providerVoiceId: "Aiden", instructions: directive)
+        XCTAssertEqual(mapped.model, "voicedesign", "a styled voice must use VoiceDesign, not the speaker map")
+        XCTAssertNil(mapped.speaker)
+        XCTAssertEqual(mapped.instruct, directive)
+        XCTAssertEqual(mapped.seed, LocalTTSClient.stableSeed(directive))
+    }
+
+    /// An unknown voice id (e.g. a cloned `qwen3-tts-vc-*`) with no style falls back to a consistent
+    /// CustomVoice speaker — so a book still renders in one steady voice rather than failing.
+    @MainActor
+    func testLocalFallbackForUnmappedVoice() {
+        let mapped = LocalTTSClient.mapVoice(providerVoiceId: "qwen3-tts-vc-some-clone-id", instructions: nil)
+        XCTAssertEqual(mapped.model, "customvoice")
+        XCTAssertEqual(mapped.speaker, LocalTTSClient.fallbackSpeaker)
+        XCTAssertNil(mapped.instruct)
+    }
+
+    /// The stable seed is deterministic (NOT Swift's per-launch-randomized hashValue), non-negative,
+    /// and varies by input — so a designed voice keeps the same identity across chunks and sessions.
+    @MainActor
+    func testStableSeedIsDeterministic() {
+        let a = LocalTTSClient.stableSeed("Warm male British narrator.")
+        let b = LocalTTSClient.stableSeed("Warm male British narrator.")
+        let c = LocalTTSClient.stableSeed("Warm female British narrator.")
+        XCTAssertEqual(a, b, "same text → same seed")
+        XCTAssertNotEqual(a, c, "different text → different seed")
+        XCTAssertGreaterThanOrEqual(a, 0)
+        XCTAssertLessThanOrEqual(a, 0x7fff_ffff)
+    }
+
+    /// The server request body is flat (`input` IS the text) and only carries the fields the chosen
+    /// model uses: CustomVoice sends `voice`; VoiceDesign sends `instruct` + `temperature` + `seed`.
+    @MainActor
+    func testLocalRequestBodyShape() {
+        // CustomVoice: model + input + voice; no instruct/seed/temperature.
+        let cv = LocalTTSClient.buildRequestBody(
+            text: "Hello there.",
+            local: LocalTTSClient.mapVoice(providerVoiceId: "Aiden", instructions: nil))
+        XCTAssertEqual(cv["model"] as? String, "customvoice")
+        XCTAssertEqual(cv["input"] as? String, "Hello there.")
+        XCTAssertEqual(cv["voice"] as? String, "aiden")
+        XCTAssertNil(cv["instruct"])
+        XCTAssertNil(cv["seed"])
+        XCTAssertNil(cv["temperature"])
+
+        // VoiceDesign: model + input + instruct + temperature + seed; no voice.
+        let vd = LocalTTSClient.buildRequestBody(
+            text: "Hello there.",
+            local: LocalTTSClient.mapVoice(providerVoiceId: VoiceStore.britishMaleVoiceId, instructions: nil))
+        XCTAssertEqual(vd["model"] as? String, "voicedesign")
+        XCTAssertEqual(vd["input"] as? String, "Hello there.")
+        XCTAssertEqual(vd["instruct"] as? String, VoiceStore.defaultMaleNarratorDescription)
+        XCTAssertEqual(vd["temperature"] as? Double, LocalTTSClient.voiceDesignTemperature)
+        XCTAssertNotNil(vd["seed"])
+        XCTAssertNil(vd["voice"])
+    }
+
+    // MARK: - LocalTextCleaner (on-device /v1/clean) — pure request body + response parsing
+
+    /// The `/v1/clean` request body is the verified contract: the raw text plus `want_metadata: true`
+    /// (so a successful clean also returns title/author). Pure — no socket.
+    @MainActor
+    func testCleanerRequestBodyShape() {
+        let body = LocalTextCleaner.buildRequestBody(text: "theriver  hasnever  details.fiThere")
+        XCTAssertEqual(body["text"] as? String, "theriver  hasnever  details.fiThere")
+        XCTAssertEqual(body["want_metadata"] as? Bool, true)
+        // Exactly the two documented keys — nothing extraneous is sent.
+        XCTAssertEqual(Set(body.keys), ["text", "want_metadata"])
+    }
+
+    /// A 200 body parses into a `CleanedText`: clean narrative + title/author + removed frontmatter. The
+    /// fields map straight through from the verified response shape.
+    @MainActor
+    func testCleanerParsesSuccessResponse() throws {
+        let json = """
+        {"clean_text": "The river has never been kind. \\"There,\\" he said.",
+         "title": "The Dying Detective",
+         "author": "Arthur Conan Doyle",
+         "removed_frontmatter": "PROJECT GUTENBERG EBOOK …",
+         "render_seconds": 3.4}
+        """
+        let result = try LocalTextCleaner.parseResponse(Data(json.utf8))
+        XCTAssertEqual(result.text, "The river has never been kind. \"There,\" he said.")
+        XCTAssertEqual(result.title, "The Dying Detective")
+        XCTAssertEqual(result.author, "Arthur Conan Doyle")
+        XCTAssertEqual(result.removedFrontmatter, "PROJECT GUTENBERG EBOOK …")
+    }
+
+    /// JSON `null` (and a blank/whitespace string) for `title`/`author` decode to nil — so a missing
+    /// title never wins over the user's typed value downstream. A missing `removed_frontmatter` is "".
+    @MainActor
+    func testCleanerParsesNullAndBlankMetadataAsNilAndEmptyFrontmatter() throws {
+        let json = """
+        {"clean_text": "Just the body, cleaned.", "title": null, "author": "   "}
+        """
+        let result = try LocalTextCleaner.parseResponse(Data(json.utf8))
+        XCTAssertEqual(result.text, "Just the body, cleaned.")
+        XCTAssertNil(result.title)                       // JSON null → nil
+        XCTAssertNil(result.author)                      // whitespace → nil
+        XCTAssertEqual(result.removedFrontmatter, "")    // absent → ""
+    }
+
+    /// An empty/whitespace `clean_text`, or a non-object body, THROWS — so the import flow falls back to
+    /// the raw text rather than replacing a real book with nothing.
+    @MainActor
+    func testCleanerRejectsEmptyOrMalformedResponse() {
+        // Whitespace-only clean_text → emptyResult.
+        XCTAssertThrowsError(try LocalTextCleaner.parseResponse(Data(#"{"clean_text": "   "}"#.utf8))) { err in
+            XCTAssertEqual(err as? LocalTextCleaner.CleanError, .emptyResult)
+        }
+        // Missing clean_text key → emptyResult (treated as empty).
+        XCTAssertThrowsError(try LocalTextCleaner.parseResponse(Data(#"{"title": "x"}"#.utf8))) { err in
+            XCTAssertEqual(err as? LocalTextCleaner.CleanError, .emptyResult)
+        }
+        // A JSON array (not the expected object) → server("unexpected response shape").
+        XCTAssertThrowsError(try LocalTextCleaner.parseResponse(Data("[]".utf8)))
+        // Non-JSON garbage → throws too.
+        XCTAssertThrowsError(try LocalTextCleaner.parseResponse(Data("not json".utf8)))
+    }
+
+    /// `clean(text:)` refuses an empty input and an over-limit input WITHOUT a round-trip (typed errors),
+    /// so the UI fails fast and falls back to raw text. Uses a tiny over-limit string built from the cap.
+    @MainActor
+    func testCleanerRejectsEmptyAndOversizeInputLocally() async {
+        let cleaner = LocalTextCleaner(baseURL: "http://127.0.0.1:1")   // never contacted (guards trip first)
+        do { _ = try await cleaner.clean(text: "   \n  "); XCTFail("empty should throw") }
+        catch { XCTAssertEqual(error as? LocalTextCleaner.CleanError, .emptyInput) }
+
+        let huge = String(repeating: "a", count: LocalTextCleaner.maxInputChars + 1)
+        do { _ = try await cleaner.clean(text: huge); XCTFail("oversize should throw") }
+        catch {
+            guard case .tooLarge = (error as? LocalTextCleaner.CleanError) else {
+                return XCTFail("expected .tooLarge, got \(error)")
+            }
+        }
+    }
+
+    // MARK: - Import metadata precedence (prefillMetadata's pure resolvers)
+
+    /// The on-device cleaner's title/author WIN over the regex heuristics when present (the LLM reads the
+    /// whole, de-garbled front matter and is far more reliable) — this is the rule `prefillMetadata`
+    /// follows, verified on its pure resolvers.
+    func testResolveMetadataPrefersLLMOverHeuristics() {
+        // Text whose heuristics WOULD find a different title/author, to prove the LLM value wins.
+        let text = "The Heuristic Title\nby Heuristic Author\n\nBody text begins here."
+        XCTAssertEqual(
+            BookSource.resolveTitle(llmTitle: "The Real Title", text: text, fileName: "whatever.pdf"),
+            "The Real Title")
+        XCTAssertEqual(
+            BookSource.resolveAuthor(llmAuthor: "Real Author", text: text),
+            "Real Author")
+    }
+
+    /// A nil/blank LLM value is treated as absent: title falls back to the in-text heuristic, then the
+    /// filename, then a generic default; author falls back to the heuristic, then nil.
+    func testResolveMetadataFallsBackWhenLLMAbsent() {
+        let text = "East of Eden\nby John Steinbeck\n\nThe Salinas Valley is in Northern California."
+        // nil LLM title → in-text heuristic wins.
+        XCTAssertEqual(BookSource.resolveTitle(llmTitle: nil, text: text, fileName: "x.pdf"), "East of Eden")
+        // Blank LLM title is absent too → heuristic.
+        XCTAssertEqual(BookSource.resolveTitle(llmTitle: "   ", text: text, fileName: "x.pdf"), "East of Eden")
+        // No in-text title + no LLM → derive from the filename.
+        XCTAssertEqual(
+            BookSource.resolveTitle(llmTitle: nil, text: "x", fileName: "the_silmarillion.pdf"),
+            "The Silmarillion")
+        // Nothing usable anywhere → the generic default.
+        XCTAssertEqual(BookSource.resolveTitle(llmTitle: nil, text: "x", fileName: ".pdf"), "Untitled book")
+        // Author: nil LLM → heuristic; blank LLM → heuristic; neither → nil.
+        XCTAssertEqual(BookSource.resolveAuthor(llmAuthor: nil, text: text), "John Steinbeck")
+        XCTAssertEqual(BookSource.resolveAuthor(llmAuthor: " ", text: text), "John Steinbeck")
+        XCTAssertNil(BookSource.resolveAuthor(llmAuthor: nil, text: "No author cue in this body."))
+    }
+
+    // MARK: - BookPackageWriter readalong sync filenames (per-chapter naming + dup collisions)
+
+    /// Each chapter's sync file is `<BookSlug>_<ChapterSlug>_readalong.json`, and the clean-text export
+    /// is `<BookSlug>_clean.txt` — the human-readable names the brief asks for.
+    func testReadalongSyncFileNameFormat() {
+        let names = BookPackageWriter.syncFileNames(
+            bookTitle: "The Dying Detective",
+            chapterTitles: ["Chapter 1", "Chapter 2"])
+        XCTAssertEqual(names, [
+            "the-dying-detective_chapter-1_readalong.json",
+            "the-dying-detective_chapter-2_readalong.json",
+        ])
+        XCTAssertEqual(BookPackageWriter.cleanTextFileName(bookTitle: "The Dying Detective"),
+                       "the-dying-detective_clean.txt")
+    }
+
+    /// Two chapters that slug to the SAME name (identical titles, here) must not collide: the 1-based
+    /// chapter index is appended to disambiguate, so every sync filename in the package is unique.
+    func testReadalongSyncFileNameDeduplicatesIdenticalTitles() {
+        let names = BookPackageWriter.syncFileNames(
+            bookTitle: "My Book",
+            chapterTitles: ["Untitled", "Untitled", "Untitled"])
+        XCTAssertEqual(names, [
+            "my-book_untitled_readalong.json",      // first keeps the plain name
+            "my-book_untitled_2_readalong.json",    // collisions get the 1-based index
+            "my-book_untitled_3_readalong.json",
+        ])
+        XCTAssertEqual(Set(names).count, names.count, "every sync filename must be unique")
+        // The manifest itself is ALWAYS readalong.json (loader discovery depends on it) — never a slug.
+        XCTAssertFalse(names.contains("readalong.json"))
+    }
+
+    /// The whole writer path uses the new names end-to-end: a generated chapter's sync file lands on disk
+    /// under `<BookSlug>_<ChapterSlug>_readalong.json`, the manifest's `sync` field points at it, the
+    /// manifest file stays `readalong.json`, and the clean-text export is written as `<Slug>_clean.txt`.
+    func testWriterEmitsReadalongSyncFilesAndCleanTextExport() throws {
+        let projectId = "test-\(UUID().uuidString)"
+        let title = "Sync Naming Book"
+        let seg = BookPackageWriter.TimedSegment(start: 0, end: 1.0, text: "Hello world.")
+        let chapters = [
+            BookPackageWriter.PreparedChapter(title: "Chapter 1",
+                                              wav: Data("RIFF----audio".utf8), segments: [seg], duration: 1.0),
+            BookPackageWriter.PreparedChapter(title: "Chapter 2",
+                                              wav: nil, segments: [], duration: 0),   // not generated yet
+        ]
+        let folder = try BookPackageWriter.write(
+            projectId: projectId, title: title, author: "Tester",
+            model: "Test Model", voice: "Narrator",
+            chapters: chapters, cleanText: "The cleaned full text of the book.")
+        defer { try? FileManager.default.removeItem(at: folder) }
+
+        let fm = FileManager.default
+        let expectedSync = "sync-naming-book_chapter-1_readalong.json"
+        XCTAssertTrue(fm.fileExists(atPath: folder.appendingPathComponent(expectedSync).path),
+                      "generated chapter's read-along sync file should exist by its new name")
+        XCTAssertTrue(fm.fileExists(atPath: folder.appendingPathComponent("ch0.wav").path),
+                      "audio stays chN.wav")
+        XCTAssertTrue(fm.fileExists(atPath: folder.appendingPathComponent("sync-naming-book_clean.txt").path),
+                      "clean-text export should be written")
+        // The manifest is named readalong.json AND its sync ref matches the on-disk filename.
+        let manifestURL = folder.appendingPathComponent("readalong.json")
+        XCTAssertTrue(fm.fileExists(atPath: manifestURL.path), "manifest must stay readalong.json")
+        let pkg = try JSONDecoder().decode(ReadalongPackage.self, from: Data(contentsOf: manifestURL))
+        XCTAssertEqual(pkg.chapters.count, 2)
+        XCTAssertEqual(pkg.chapters[0].sync, expectedSync)   // manifest sync ref == on-disk name
+        XCTAssertEqual(pkg.chapters[0].audio, "ch0.wav")
+        XCTAssertNil(pkg.chapters[1].sync, "ungenerated chapter carries no sync ref")
+        // The clean export holds exactly what we passed.
+        let exported = try String(contentsOf: folder.appendingPathComponent("sync-naming-book_clean.txt"), encoding: .utf8)
+        XCTAssertEqual(exported, "The cleaned full text of the book.")
+    }
+
+    // MARK: - LocalTextCleaner LIVE integration (skips if the server isn't reachable)
+
+    /// A real round-trip against the running local `/v1/clean` server: POST the garbled sample and assert
+    /// the cleaner fixes the run-together words (e.g. "theriver" → "the river") and returns valid text —
+    /// the contract the brief calls for. GUARDED: if the server isn't reachable (no Mac running it —
+    /// e.g. CI), the network error is caught and the test is SKIPPED, so the suite passes without it. The
+    /// server IS running per the brief, so this should actually exercise.
+    @MainActor
+    func testLiveCleanerFixesGarbledText() async throws {
+        let cleaner = LocalTextCleaner(baseURL: "http://127.0.0.1:8123")
+        let garbled = """
+        Theriver was wide and he hasnever crossed it. He had work-ing hands and \
+        wanted neither foodnor rest. He looked up.fiThere it is,him.He smiled.
+        """
+        let result: CleanedText
+        do {
+            result = try await cleaner.clean(text: garbled)
+        } catch {
+            throw XCTSkip("Local /v1/clean server not reachable on 127.0.0.1:8123 — skipping live test. (\(error.localizedDescription))")
+        }
+        // The cleaned text is non-empty and the garbled run-togethers are repaired.
+        XCTAssertFalse(result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let lowered = result.text.lowercased()
+        XCTAssertTrue(lowered.contains("the river"), "expected 'theriver' → 'the river'; got: \(result.text)")
+        XCTAssertFalse(lowered.contains("theriver"), "run-together 'theriver' should be gone: \(result.text)")
+        // A couple more of the brief's documented garbles get repaired too (belt-and-suspenders on the
+        // same live response, no extra round-trip).
+        XCTAssertTrue(lowered.contains("has never"), "expected 'hasnever' → 'has never'; got: \(result.text)")
+        XCTAssertFalse(lowered.contains("hasnever"), "run-together 'hasnever' should be gone: \(result.text)")
     }
 }
