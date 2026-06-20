@@ -10,23 +10,23 @@
     <div class="app-shell">
       <aside class="sidebar" aria-label="Library">
         <div class="brand">
-          <div class="brand-mark">R</div>
+          <div class="brand-mark" aria-hidden="true">R</div>
           <div>
             <div class="brand-title">Readalong</div>
             <div class="brand-subtitle">Audiobook reader</div>
           </div>
         </div>
 
-        <button class="nav-item active" type="button" data-view="reader">
-          <span class="nav-icon">▤</span>
+        <button class="nav-item active" type="button" data-view="reader" aria-current="page">
+          <span class="nav-icon" aria-hidden="true">▤</span>
           Reader
         </button>
         <button class="nav-item" type="button" data-view="library">
-          <span class="nav-icon">▦</span>
+          <span class="nav-icon" aria-hidden="true">▦</span>
           Library
         </button>
         <button class="nav-item" type="button" data-view="import">
-          <span class="nav-icon">＋</span>
+          <span class="nav-icon" aria-hidden="true">＋</span>
           Import
         </button>
 
@@ -125,12 +125,12 @@
         <div class="transport" aria-label="Playback controls">
           <div class="scrub-row">
             <span id="currentTime">0:00</span>
-            <input id="timeline" type="range" min="0" max="1" step="0.01" value="0" />
+            <input id="timeline" type="range" min="0" max="1" step="0.01" value="0" aria-label="Seek through audiobook" />
             <span id="durationTime">0:00</span>
           </div>
           <div class="button-row">
             <button class="transport-button" id="rewindButton" type="button" aria-label="Back 15 seconds">Back 15s</button>
-            <button class="play-button" id="playButton" type="button" aria-label="Play">▶</button>
+            <button class="play-button" id="playButton" type="button" aria-label="Play" aria-pressed="false">▶</button>
             <button class="transport-button" id="forwardButton" type="button" aria-label="Forward 30 seconds">Forward 30s</button>
           </div>
         </div>

@@ -104,7 +104,10 @@ function setupNavigation() {
 
 function showView(view) {
   document.querySelectorAll(".nav-item").forEach((item) => {
-    item.classList.toggle("active", item.dataset.view === view);
+    const isActive = item.dataset.view === view;
+    item.classList.toggle("active", isActive);
+    if (isActive) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
   });
   document.querySelectorAll(".view").forEach((panel) => {
     panel.classList.remove("active-view");
@@ -116,9 +119,9 @@ function setupPlayer() {
   els.playButton.addEventListener("click", togglePlay);
   els.audio.addEventListener("timeupdate", onTimeUpdate);
   els.audio.addEventListener("loadedmetadata", onLoadedMetadata);
-  els.audio.addEventListener("play", () => (els.playButton.textContent = "Ⅱ"));
-  els.audio.addEventListener("pause", () => (els.playButton.textContent = "▶"));
-  els.audio.addEventListener("ended", () => (els.playButton.textContent = "▶"));
+  els.audio.addEventListener("play", () => setPlayButtonState(true));
+  els.audio.addEventListener("pause", () => setPlayButtonState(false));
+  els.audio.addEventListener("ended", () => setPlayButtonState(false));
 
   els.rewindButton.addEventListener("click", () => seekRelative(-15));
   els.forwardButton.addEventListener("click", () => seekRelative(30));
@@ -357,6 +360,12 @@ function updateActiveSegment(index, scroll) {
     els.playerLine.textContent = active.textContent;
     if (scroll) active.scrollIntoView({ block: "center", behavior: "smooth" });
   }
+}
+
+function setPlayButtonState(playing) {
+  els.playButton.textContent = playing ? "Ⅱ" : "▶";
+  els.playButton.setAttribute("aria-label", playing ? "Pause" : "Play");
+  els.playButton.setAttribute("aria-pressed", playing ? "true" : "false");
 }
 
 function togglePlay() {
