@@ -240,6 +240,8 @@ def sample(args: argparse.Namespace) -> None:
     preset = get_preset(args.preset)
     speed = args.speed if args.speed > 0 else preset.speed
     voices = [voice.strip() for voice in args.voices.split(",") if voice.strip()]
+    if not voices:
+        raise ValueError("--voices is empty; provide at least one comma-separated voice")
     parts = [
         TextPart(index=i, title=f"sample-{voice}", text=args.text)
         for i, voice in enumerate(voices, start=1)
@@ -249,6 +251,7 @@ def sample(args: argparse.Namespace) -> None:
     for part, voice in zip(parts, voices):
         args.voice = voice
         manifest.extend(render_parts(args, [part], speed, preset.style, preset.tags_allowed, return_manifest=True))
+    args.out.mkdir(parents=True, exist_ok=True)
     write_manifest(args.out, manifest)
     write_sync(args.out, manifest)
 

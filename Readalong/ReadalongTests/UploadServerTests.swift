@@ -1,5 +1,8 @@
 import XCTest
 @testable import Readalong
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// Tests for the on-device upload server: the pure HTTP head parser, plus
 /// end-to-end uploads over a real loopback socket.
@@ -44,6 +47,72 @@ final class UploadServerTests: ReadalongTestCase {
         XCTAssertEqual(h.safeFileName(), "ch0.wav")
         h.path = "/file/normal.wav"
         XCTAssertEqual(h.safeFileName(), "normal.wav")
+    }
+
+    /// A bare dot-name must be rejected: `lastPathComponent` returns ".." verbatim and
+    /// `appendingPathComponent("..")` would resolve to staging's PARENT (sandbox escape).
+    /// safeFileName() now returns "" for these so startStreaming answers 400.
+    func testSafeFileNameRejectsDotRelativeNames() {
+        var h = HTTPRequestHead()
+        h.path = "/file/%2e%2e"          // ".."  → would escape to staging's parent
+        XCTAssertEqual(h.safeFileName(), "")
+        h.path = "/file/%2e"             // "."   → would be the staging dir itself
+        XCTAssertEqual(h.safeFileName(), "")
+        h.path = "/file/sub%2f%2e%2e"    // "sub/.." → lastPathComponent is ".."
+        XCTAssertEqual(h.safeFileName(), "")
+        // A name that merely *contains* dots is fine — only the exact "." / ".." are rejected.
+        h.path = "/file/..wav"
+        XCTAssertEqual(h.safeFileName(), "..wav")
+        h.path = "/file/ch0..sync.json"
+        XCTAssertEqual(h.safeFileName(), "ch0..sync.json")
+    }
+
+    /// An embedded NUL byte has no business in a filename; it's stripped defensively.
+    func testSafeFileNameStripsNulByte() {
+        var h = HTTPRequestHead()
+        h.path = "/file/foo%00.wav"
+        XCTAssertEqual(h.safeFileName(), "foo.wav")
+    }
+
+    /// A traversal PUT must not write to staging's parent: with safeFileName() returning ""
+    /// the streaming path answers 400 and nothing is created outside staging.
+    func testTraversalPutIsRejectedAndWritesNothing() throws {
+        let server = startServer()
+        defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+
+        // %2e%2e == ".." — the dangerous case. Expect a 4xx, never a 200.
+        let status = request(port, "PUT", "/file/%2e%2e", body: TestPackage.fakeWav).status
+        XCTAssertTrue((400...499).contains(status), "traversal PUT should be a client error, was \(status)")
+
+        // The staging dir's parent must not have gained a stray file from this request.
+        let parent = server.staging.deletingLastPathComponent()
+        let sibling = parent.appendingPathComponent("..-leak-check")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sibling.path))
+    }
+
+    /// A client that lies about Content-Length (sends MORE than it promised) must not have the
+    /// overflow appended to the staged file — the on-disk size must equal the advertised length,
+    /// or a sync.json / CSV would be corrupted by trailing garbage.
+    func testOverlongBodyIsTrimmedToContentLength() throws {
+        let server = startServer()
+        defer { server.stop() }
+        let port = try XCTUnwrap(server.boundPort)
+
+        // A raw client that LIES about Content-Length: it advertises 5 bytes but sends 11.
+        // URLSession can't express this — it rewrites Content-Length to match the body — so we
+        // speak HTTP directly over a loopback socket. The server must store exactly the first 5
+        // bytes; a longer file would corrupt a sync.json / API-key CSV with trailing garbage.
+        let raw = "PUT /file/trim.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nHELLOWORLD!"
+        XCTAssertTrue(sendRaw(port: port, Data(raw.utf8)), "could not reach loopback server")
+
+        let staged = server.staging.appendingPathComponent("trim.bin")
+        spinRunLoop(until: {
+            (try? staged.resourceValues(forKeys: [.fileSizeKey]).fileSize) == 5
+        }, timeout: 3)
+        let onDisk = try Data(contentsOf: staged)
+        XCTAssertEqual(onDisk.count, 5, "stored file must be exactly Content-Length bytes")
+        XCTAssertEqual(onDisk, Data("HELLO".utf8))
     }
 
     func testReasonPhrases() {
@@ -189,6 +258,35 @@ final class UploadServerTests: ReadalongTestCase {
         while !condition() && Date() < deadline {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
+    }
+
+    /// Speak raw bytes to the loopback server over a blocking POSIX socket, then read once
+    /// (bounded by a receive timeout) so the server has finished handling before we return.
+    /// Returns false if the socket couldn't be opened/connected. Used to send requests that
+    /// URLSession refuses to express verbatim (e.g. a deliberately wrong Content-Length).
+    @discardableResult
+    private func sendRaw(port: UInt16, _ bytes: Data) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard connected else { return false }
+        let sent = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        guard sent == bytes.count else { return false }
+        var buf = [UInt8](repeating: 0, count: 512)
+        _ = read(fd, &buf, buf.count)   // let the server process + reply; bounded by SO_RCVTIMEO
+        return true
     }
 
     /// Synchronous HTTP request to the loopback server. Blocks the calling thread

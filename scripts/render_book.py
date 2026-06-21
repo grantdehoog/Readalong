@@ -112,10 +112,25 @@ def is_done(d: Path) -> bool:
     return (d / "sync.json").exists() and (d / "book.wav").exists()
 
 
+def parse_range(argv: list[str], default_start: int = 1, default_end: int = 5) -> tuple[int, int]:
+    """Parse the optional ``[START END]`` chapter range from argv (argv[0] is the program).
+
+    Raises ``SystemExit`` with a clear message on a non-integer argument or an inverted
+    range, rather than letting ``int(...)`` blow up with a bare ``ValueError`` traceback.
+    """
+    try:
+        start = int(argv[1]) if len(argv) > 1 else default_start
+        end = int(argv[2]) if len(argv) > 2 else default_end
+    except ValueError:
+        raise SystemExit(f"usage: render_book.py [START END]  (integers); got {argv[1:3]}")
+    if start > end:
+        raise SystemExit(f"START ({start}) must be <= END ({end})")
+    return start, end
+
+
 def main() -> int:
     global _log_fh
-    start = int(sys.argv[1]) if len(sys.argv) > 1 else 1
-    end = int(sys.argv[2]) if len(sys.argv) > 2 else 5
+    start, end = parse_range(sys.argv)
 
     OUT.mkdir(parents=True, exist_ok=True)
     _log_fh = open(LOG, "a", encoding="utf-8")

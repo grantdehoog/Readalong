@@ -51,6 +51,23 @@ _CLIENT: CloudTtsClient | None = None
 _CLONE_VOICES: dict[str, dict] = {}
 
 
+def _header_safe(value) -> str:
+    """Make an arbitrary (possibly user-supplied) value safe to put in an HTTP header.
+
+    stdlib ``BaseHTTPRequestHandler.send_header`` neither rejects CR/LF in the value
+    (allowing header injection / response splitting) nor handles non-latin-1 characters
+    (a Chinese voice id would raise ``UnicodeEncodeError`` and break the response). Both
+    matter because ``voice``/``speed``/``response_format`` come straight from the request
+    body. We strip CR/LF and any other control chars and coerce to latin-1 so the value is
+    always a single, encodable header line.
+    """
+    s = str(value)
+    # Drop CR, LF, and other C0/C1 control chars (anything that could start a new header).
+    s = "".join(ch for ch in s if ch >= " " and ch != "\x7f")
+    # send_header encodes as latin-1; replace anything outside that range so it never raises.
+    return s.encode("latin-1", "replace").decode("latin-1")
+
+
 def _resolve_request_voice(voice: str | None) -> tuple[str, str | None]:
     """Resolve a requested voice name to (voice_id, override_model).
 
@@ -60,7 +77,9 @@ def _resolve_request_voice(voice: str | None) -> tuple[str, str | None]:
     """
     if voice:
         entry = _CLONE_VOICES.get(voice.strip())
-        if entry:
+        # A hand-edited registry entry may be missing voice_id; fall through to the raw
+        # name in that case rather than raising a KeyError on the request path.
+        if entry and entry.get("voice_id"):
             return entry["voice_id"], entry.get("model")
     return (voice or DEFAULT_VOICE), None
 
@@ -123,14 +142,14 @@ class Handler(BaseHTTPRequestHandler):
 
         fmt = (req.get("response_format") or "wav").lower()
         self.send_response(200)
-        self.send_header("Content-Type", f"audio/{fmt}")
+        self.send_header("Content-Type", _header_safe(f"audio/{fmt}"))
         self.send_header("Content-Length", str(len(audio)))
         self.send_header("X-Render-Seconds", f"{dt:.2f}")
         self.send_header("X-TTS-Backend", "dashscope")
-        self.send_header("X-TTS-Voice", str(voice_id))
+        self.send_header("X-TTS-Voice", _header_safe(voice_id))
         if speed not in (None, "", 0):
             # Contract-compat only: surface that a speed was requested but not applied.
-            self.send_header("X-Speed-Ignored", str(speed))
+            self.send_header("X-Speed-Ignored", _header_safe(speed))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(audio)

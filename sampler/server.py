@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import uuid
@@ -62,6 +63,10 @@ INFER_PORT = int(os.environ.get("INFER_PORT", "8123"))
 INFER_URL = f"http://127.0.0.1:{INFER_PORT}"
 BASE_VOICE = "warm mature literary audiobook narrator, restrained, reflective, clear"
 _infer_proc: subprocess.Popen | None = None
+# ThreadingHTTPServer runs each request on its own thread, so the spawn check
+# below is a read-modify-write on the shared _infer_proc and must be serialized
+# or concurrent first-hits can each fork a duplicate inference server.
+_infer_lock = threading.Lock()
 
 # Make `readalong` importable for in-process text extraction and ensure the
 # subprocess CLI resolves the same package.
@@ -69,6 +74,10 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 PORT = int(os.environ.get("PORT", "8765"))
+
+# Cap any single request body so a runaway/hostile upload can't exhaust memory
+# (every body is read fully into RAM). 64 MiB comfortably fits a long voice clip.
+MAX_BODY_BYTES = int(os.environ.get("SAMPLER_MAX_BODY", str(64 * 1024 * 1024)))
 
 # --- Model catalog -----------------------------------------------------------
 # Each model maps a friendly card in the UI to a concrete `readalong` backend.
@@ -166,9 +175,12 @@ def model_availability(model: dict) -> dict:
 def extract_excerpt(doc_path: Path, page_start: int, page_end: int, max_chars: int) -> dict:
     from readalong.textio import normalize_text, read_input
 
+    # Clamp to a sane window so a hostile/garbage value can't drive the
+    # sentence-boundary math below into negative slices (or huge allocations).
+    max_chars = max(1, min(int(max_chars), 100_000))
     text = normalize_text(read_input(doc_path, page_start=page_start, page_end=page_end))
     full_chars = len(text)
-    excerpt = text[: max(1, max_chars)]
+    excerpt = text[:max_chars]
     if len(text) > max_chars:
         # Back up to the last sentence boundary so samples end cleanly.
         window = excerpt[int(max_chars * 0.5):]
@@ -274,16 +286,19 @@ def _infer_up() -> bool:
 def spawn_inference_server() -> None:
     """Start scripts/tts_server.py (resident MLX models) if not already up."""
     global _infer_proc
-    if _infer_up():
-        return
-    if _infer_proc is None or _infer_proc.poll() is not None:
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(SRC) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        log = open(VOICELAB / "_infer_server.log", "a")
-        _infer_proc = subprocess.Popen(
-            [sys.executable, str(ROOT / "scripts" / "tts_server.py"), "--port", str(INFER_PORT)],
-            cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT,
-        )
+    # Serialize the check-and-spawn: without this, two concurrent requests that
+    # both see the server down would each fork a separate inference process.
+    with _infer_lock:
+        if _infer_up():
+            return
+        if _infer_proc is None or _infer_proc.poll() is not None:
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(SRC) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            log = open(VOICELAB / "_infer_server.log", "a")
+            _infer_proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "scripts" / "tts_server.py"), "--port", str(INFER_PORT)],
+                cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT,
+            )
 
 
 def ensure_inference_server(timeout: int = 90) -> bool:
@@ -330,6 +345,14 @@ def voicelab_config() -> dict:
 
 # --- Voice library (persistent, with provenance) -----------------------------
 
+# Guards the read-modify-write of voices.json across server threads. Every
+# save/upload/rename/delete loads the index, mutates it, and writes it back;
+# without serialization concurrent writers lose each other's updates and a
+# reader can observe a half-written file. Held only around the in-memory
+# critical section + the (fast, atomic) replace, never across subprocess/HTTP.
+_VOICES_LOCK = threading.RLock()
+
+
 def load_voices() -> list[dict]:
     if VL_INDEX.exists():
         try:
@@ -340,7 +363,11 @@ def load_voices() -> list[dict]:
 
 
 def write_voices(voices: list[dict]) -> None:
-    VL_INDEX.write_text(json.dumps(voices, indent=2) + "\n")
+    # Write to a temp file in the same dir, then os.replace() so readers always
+    # see either the old or the new index in full — never a truncated write.
+    tmp = VL_INDEX.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(voices, indent=2) + "\n")
+    os.replace(tmp, VL_INDEX)
 
 
 def voice_public(v: dict) -> dict:
@@ -369,6 +396,10 @@ def seed_voices() -> None:
 
 
 # --- HTTP handler ------------------------------------------------------------
+
+class BodyTooLarge(Exception):
+    """Raised when a request body exceeds MAX_BODY_BYTES."""
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "ReadalongVoiceLab/0.1"
@@ -399,8 +430,35 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length", "0"))
-        return self.rfile.read(length) if length else b""
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except (TypeError, ValueError):
+            length = 0
+        if length <= 0:
+            return b""
+        if length > MAX_BODY_BYTES:
+            # Drain (bounded) so the socket stays consistent, then signal too-large.
+            raise BodyTooLarge(length)
+        return self.rfile.read(length)
+
+    def _guard(self, fn):
+        """Run a route handler, turning bad input / oversize / unexpected errors
+        into clean JSON responses instead of leaking a traceback or breaking the
+        socket. Handlers that already replied won't be double-sent (the guards
+        below only fire when the handler raised before writing)."""
+        try:
+            fn()
+        except BodyTooLarge:
+            self._send_json({"error": "request body too large"}, 413)
+        except (ValueError, KeyError, TypeError) as exc:
+            # Malformed query/JSON params (bad int/float, missing fields, …).
+            self._send_json({"error": f"bad request: {exc}"}, 400)
+        except BrokenPipeError:
+            pass  # client hung up mid-response; nothing useful to send.
+        except Exception:  # noqa: BLE001 — last-resort guard, don't leak internals
+            import traceback
+            sys.stderr.write(traceback.format_exc())
+            self._send_json({"error": "internal error"}, 500)
 
     # -- routing --
     def do_GET(self):
@@ -408,6 +466,9 @@ class Handler(BaseHTTPRequestHandler):
         route = parsed.path
         query = parse_qs(parsed.query)
 
+        self._guard(lambda: self._route_get(route, query))
+
+    def _route_get(self, route, query):
         if route == "/" or route == "/index.html":
             self._send_file(STATIC / "index.html", "text/html; charset=utf-8")
             return
@@ -452,7 +513,7 @@ class Handler(BaseHTTPRequestHandler):
         }
         handler = routes.get(route)
         if handler:
-            handler()
+            self._guard(handler)
         else:
             self._send_json({"error": "not found"}, 404)
 
@@ -544,9 +605,10 @@ class Handler(BaseHTTPRequestHandler):
                  "prompt": (payload.get("prompt") or "").strip(),
                  "ref_text": ref_text, "clip": f"{vid}.wav",
                  "created": time.strftime("%Y-%m-%d %H:%M:%S")}
-        voices = load_voices()
-        voices.append(voice)
-        write_voices(voices)
+        with _VOICES_LOCK:
+            voices = load_voices()
+            voices.append(voice)
+            write_voices(voices)
         self._send_json({"ok": True, "voice": voice_public(voice)})
 
     def _handle_voices_upload(self, query):
@@ -567,9 +629,10 @@ class Handler(BaseHTTPRequestHandler):
         voice = {"id": vid, "name": name, "source": "uploaded", "model": "upload",
                  "prompt": "", "ref_text": ref_text, "clip": f"{vid}{ext}",
                  "created": time.strftime("%Y-%m-%d %H:%M:%S")}
-        voices = load_voices()
-        voices.append(voice)
-        write_voices(voices)
+        with _VOICES_LOCK:
+            voices = load_voices()
+            voices.append(voice)
+            write_voices(voices)
         self._send_json({"ok": True, "voice": voice_public(voice)})
 
     def _handle_voices_rename(self):
@@ -578,13 +641,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         vid = payload.get("id")
         name = (payload.get("name") or "").strip()[:80]
-        voices = load_voices()
-        v = next((x for x in voices if x["id"] == vid), None)
-        if not v or not name:
-            self._send_json({"error": "voice not found or empty name"}, 400)
-            return
-        v["name"] = name
-        write_voices(voices)
+        with _VOICES_LOCK:
+            voices = load_voices()
+            v = next((x for x in voices if x.get("id") == vid), None)
+            if not v or not name:
+                self._send_json({"error": "voice not found or empty name"}, 400)
+                return
+            v["name"] = name
+            write_voices(voices)
         self._send_json({"ok": True, "voice": voice_public(v)})
 
     def _handle_voices_delete(self):
@@ -592,13 +656,20 @@ class Handler(BaseHTTPRequestHandler):
         if payload is None:
             return
         vid = payload.get("id")
-        voices = load_voices()
-        v = next((x for x in voices if x["id"] == vid), None)
-        if not v:
-            self._send_json({"error": "voice not found"}, 404)
-            return
-        (VL_LIB / v["clip"]).unlink(missing_ok=True)
-        write_voices([x for x in voices if x["id"] != vid])
+        with _VOICES_LOCK:
+            voices = load_voices()
+            v = next((x for x in voices if x.get("id") == vid), None)
+            if not v:
+                self._send_json({"error": "voice not found"}, 404)
+                return
+            clip = v.get("clip")
+            if clip:
+                # Defensive: only unlink inside the library dir, never follow a
+                # malformed/hand-edited clip path out of it.
+                target = (VL_LIB / clip).resolve()
+                if target.is_relative_to(VL_LIB.resolve()):
+                    target.unlink(missing_ok=True)
+            write_voices([x for x in voices if x.get("id") != vid])
         self._send_json({"ok": True})
 
     def _handle_narrate(self):
@@ -608,14 +679,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         vid = payload.get("voice_id")
         text = (payload.get("text") or "").strip()[:4000]
-        v = next((x for x in load_voices() if x["id"] == vid), None)
+        v = next((x for x in load_voices() if x.get("id") == vid), None)
         if not v:
             self._send_json({"error": "voice not found"}, 404)
             return
         if not text:
             self._send_json({"error": "text required"}, 400)
             return
-        if not v.get("ref_text"):
+        if not v.get("ref_text") or not v.get("clip"):
             self._send_json({"error": "this voice has no transcript; cloning needs one"}, 400)
             return
         ref_path = VL_LIB / v["clip"]
@@ -681,7 +752,8 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_audio(self, query):
         job = query.get("job", [""])[0]
         fname = query.get("file", [""])[0]
-        if not job or not fname or "/" in job or "/" in fname or ".." in fname:
+        if (not job or not fname or "/" in job or "/" in fname
+                or ".." in job or ".." in fname):
             self._send_json({"error": "bad request"}, 400)
             return
         target = (JOBS / job / "audio" / fname).resolve()

@@ -155,7 +155,14 @@ enum WAVTool {
             } else {
                 format = (p.sampleRate, p.channels, p.bitsPerSample)
             }
-            pcm.append(p.data)
+            // Append only COMPLETE sample frames. A segment whose `data` payload isn't a whole
+            // multiple of `blockAlign` (an odd/partial trailing byte — a truncated download, or a
+            // header that over-declared by a byte) would otherwise byte-SHIFT every following
+            // segment's samples, turning the rest of the chapter into noise. Drop the stray bytes so
+            // each segment starts frame-aligned and the concatenated frame count equals the sum of the
+            // per-segment `frameCount`s the `durations` are derived from.
+            let frameBytes = p.frameCount * p.blockAlign
+            pcm.append(p.data.prefix(frameBytes))
             durations.append(p.durationSeconds)
         }
 

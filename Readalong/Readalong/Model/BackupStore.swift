@@ -203,6 +203,10 @@ enum BackupStore {
         // without the iCloud entitlement. (CloudSync is @MainActor; hop over to call it.)
         Task { @MainActor in CloudSync.shared.reseedFromLocal() }
         NotificationCenter.default.post(name: .readalongDataRestored, object: nil)
+        // A restore can bring back per-book cover palette overrides (`coverOverrides.v1`). The
+        // library/cover picker only redraw covers on `CoverStore.didChange`, not on the generic
+        // restore signal, so post it too — otherwise restored palettes wouldn't appear until relaunch.
+        NotificationCenter.default.post(name: CoverStore.didChange, object: nil)
         return summary(of: env)
     }
 

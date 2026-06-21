@@ -47,7 +47,11 @@ def analyze_wav(path: Path, silence_threshold: float = 300.0, window_seconds: fl
     window = max(1, int(sample_rate * window_seconds))
     rms = _window_rms(samples, window)
     silent = rms < silence_threshold
-    runs = _runs(silent, window_seconds)
+    duration = samples.size / sample_rate
+    # `_runs` measures the final (possibly partial) window as a full `window_seconds`, so a
+    # trailing run can overshoot the real clip length. Clamp run ends to `duration` so reported
+    # silences never exceed the audio (e.g. leading silence longer than the whole clip).
+    runs = [(start, min(end, duration)) for start, end in _runs(silent, window_seconds)]
     long_silences = [
         {"start": round(start, 3), "end": round(end, 3), "duration": round(end - start, 3)}
         for start, end in runs
@@ -57,7 +61,6 @@ def analyze_wav(path: Path, silence_threshold: float = 300.0, window_seconds: fl
     trailing = 0.0
     if runs and runs[0][0] == 0.0:
         leading = runs[0][1]
-    duration = samples.size / sample_rate
     if runs and abs(runs[-1][1] - duration) <= window_seconds * 1.5:
         trailing = duration - runs[-1][0]
 

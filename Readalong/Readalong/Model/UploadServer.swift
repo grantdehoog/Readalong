@@ -73,9 +73,18 @@ struct HTTPRequestHead {
     /// Prevents path traversal AND flattens folder-relative upload paths (e.g. a
     /// "MyBook/ch0.wav" from a folder selection) to a bare basename — which is how
     /// the manifest references its files, so they always match.
+    ///
+    /// `lastPathComponent` strips directory parts, but for a path that decodes to "."
+    /// or ".." it returns that dot-name verbatim — and `appendingPathComponent("..")`
+    /// then resolves to staging's PARENT, escaping the sandbox. So we reject the
+    /// dot-only relative names (and any embedded NUL, which has no business in a
+    /// filename) by returning "", which the streaming path rejects with 400.
     func safeFileName() -> String {
         let raw = (path.removingPercentEncoding ?? path).replacingOccurrences(of: "/file/", with: "")
-        return (raw as NSString).lastPathComponent
+        var name = (raw as NSString).lastPathComponent
+        name = name.replacingOccurrences(of: "\0", with: "")
+        if name == "." || name == ".." { return "" }
+        return name
     }
 }
 
@@ -1390,10 +1399,17 @@ private final class HTTPConnection {
     /// Append a chunk to the open file; on a write error surface 500 (don't lie "ok").
     private func writeChunk(_ data: Data) {
         guard !writeFailed, let fh = fileHandle else { return }
+        // Never write past the declared Content-Length: if a client streams more bytes than it
+        // promised, trim the overflow so the staged file is exactly the advertised size (a longer
+        // file would corrupt a sync.json / API-key CSV with trailing garbage). Once we reach the
+        // length we complete and ignore the rest.
+        let limit = head?.contentLength ?? 0
+        let remaining = max(0, limit - bytesWritten)
+        let slice = data.count > remaining ? data.prefix(remaining) : data
         do {
-            try fh.write(contentsOf: data)
-            bytesWritten += data.count
-            if bytesWritten >= (head?.contentLength ?? 0) { completeStreaming() }
+            if !slice.isEmpty { try fh.write(contentsOf: slice) }
+            bytesWritten += slice.count
+            if bytesWritten >= limit { completeStreaming() }
         } catch {
             writeFailed = true
             closeFile()

@@ -14,6 +14,24 @@ class TtsBackend(ABC):
         raise NotImplementedError
 
 
+def _ensure_wav_bytes(data: bytes, source: str) -> bytes:
+    """Sanity-check that ``data`` looks like a RIFF/WAVE payload before we write it to disk.
+
+    A local/proxy TTS server can return HTTP 200 with a JSON error body (or an HTML error
+    page) instead of audio. Writing that verbatim to a ``.wav`` produces a file that fails
+    to play and is confusing to debug. The WAV magic is the 4-byte ``RIFF`` tag followed by
+    a 4-byte size and the ``WAVE`` form type, so we check both the ``RIFF`` and ``WAVE``
+    markers. On mismatch we raise with a short, key-free snippet of what came back instead.
+    """
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return data
+    snippet = data[:200].decode("utf-8", "replace").strip()
+    raise RuntimeError(
+        f"{source} did not return WAV audio (got {len(data)} bytes, not RIFF/WAVE). "
+        f"Response starts with: {snippet!r}"
+    )
+
+
 class KokoroBackend(TtsBackend):
     def __init__(self, lang_code: str = "a") -> None:
         try:
@@ -68,8 +86,9 @@ class OpenAiSpeechBackend(TtsBackend):
         }
         response = requests.post(self.url, json=payload, timeout=self.timeout)
         response.raise_for_status()
+        audio = _ensure_wav_bytes(response.content, f"speech server {self.url}")
         output_wav.parent.mkdir(parents=True, exist_ok=True)
-        output_wav.write_bytes(response.content)
+        output_wav.write_bytes(audio)
 
 
 class CommandBackend(TtsBackend):
@@ -172,8 +191,9 @@ class MlxServerBackend(TtsBackend):
             ) from exc
         if response.status_code != 200:
             raise RuntimeError(f"TTS server error {response.status_code}: {response.text[:300]}")
+        audio = _ensure_wav_bytes(response.content, f"TTS server {self.url}")
         output_wav.parent.mkdir(parents=True, exist_ok=True)
-        output_wav.write_bytes(response.content)
+        output_wav.write_bytes(audio)
 
 
 class SineDebugBackend(TtsBackend):

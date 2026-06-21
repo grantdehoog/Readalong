@@ -45,6 +45,11 @@ final class AudioController {
 
     private var remoteCommandsRegistered = false
 
+    /// Whether playback was active when an audio-session interruption BEGAN. The system only
+    /// permits resuming an interruption it paused; resuming one that hit us while already paused
+    /// would start audio the user had stopped. Remembered on `.began`, consulted on `.ended`.
+    private var wasPlayingBeforeInterruption = false
+
     /// Bookmarks for the current book (sorted), loaded on `load`; toggling persists via BookmarkStore.
     private(set) var bookmarks: [BookmarkStore.Bookmark] = []
 
@@ -115,17 +120,23 @@ final class AudioController {
         switch type {
         case .began:
             // System paused our audio; keep our state consistent (don't auto-resume on .ended
-            // unless told to). Mirror a normal pause so the transport reflects reality.
+            // unless told to). Mirror a normal pause so the transport reflects reality. Remember
+            // whether we were actually playing so `.ended` doesn't resume a user-paused book.
+            wasPlayingBeforeInterruption = isPlaying
             if isPlaying { pause() }
         case .ended:
             // Re-activate the session (it was deactivated during the interruption) OFF the main
             // thread so re-activation can't freeze the UI. Bypass the once-guard so this genuinely
             // re-activates; the resume below doesn't depend on the activation having completed.
             sessionQueue.async { try? AVAudioSession.sharedInstance().setActive(true) }
-            if let optsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt,
+            // Only resume when the system says we may AND we were playing before the interruption —
+            // otherwise an interruption that arrived while paused would start audio unbidden.
+            if wasPlayingBeforeInterruption,
+               let optsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt,
                AVAudioSession.InterruptionOptions(rawValue: optsRaw).contains(.shouldResume) {
                 play()
             }
+            wasPlayingBeforeInterruption = false
         @unknown default:
             break
         }
@@ -375,8 +386,23 @@ final class AudioController {
     /// Skip back, then snap to the start of the line we landed in so reading resumes
     /// at the beginning of that line.
     func seekBackward() { seek(to: snapToLineStart(currentTime - skipBack)) }
-    /// Skip forward, then snap to the start of the line we landed in.
-    func seekForward() { seek(to: snapToLineStart(currentTime + skipForward)) }
+    /// Skip forward, then snap to the start of the line we landed in. When the skip would
+    /// run off the end of the chapter, roll into the next chapter instead of bouncing back to
+    /// the last line's start: `snapToLineStart` clamps to `duration` and then snaps to the
+    /// containing (last) line, so without this a forward skip near a chapter end would land on —
+    /// or even move backward to — the last line's start instead of advancing.
+    func seekForward() {
+        let raw = currentTime + skipForward
+        // Past the chapter end: advance to the next chapter (matching auto-advance), or pin to
+        // the end when there's no next chapter. Only when the raw target is genuinely beyond the
+        // last line — an in-chapter skip still snaps to its line start as before.
+        if raw >= duration, !audioSegments.isEmpty {
+            if hasNextChapter { nextChapter() }
+            else { seek(to: duration) }
+            return
+        }
+        seek(to: snapToLineStart(raw))
+    }
 
     /// Snap a chapter-relative time to the START of the (real) segment that contains it,
     /// using the same binary search as the highlight. Respects chapter-relative timing.
@@ -399,23 +425,43 @@ final class AudioController {
         cancelIntro()
         currentTime = max(0, min(duration, t))
         player?.currentTime = (currentChapter?.audioStart ?? 0) + currentTime
+        // Cancelling the intro above can leave us "playing" while the player is still parked
+        // (seeking during the chapter-intro hold): resume it so the clock doesn't freeze with the
+        // transport showing playback. No-op when paused or already running.
+        if isPlaying, !virtual, let p = player, !p.isPlaying {
+            p.enableRate = true
+            p.play(); p.rate = rate
+        }
         lastTick = Date()
         saveProgress()
         updateNowPlaying()
     }
 
     /// Set the rate, snapped to the 0.05 grid and clamped to the allowed range. Persisted so the
-    /// chosen narration speed survives relaunch.
+    /// chosen narration speed survives relaunch. A non-finite input (e.g. a corrupt `playbackRate.v1`
+    /// pref that decoded to NaN, or NaN propagated through arithmetic) is treated as 1.0× rather than
+    /// flowing through the clamp — `min`/`max` only neutralize NaN here by argument-order luck, so we
+    /// guard explicitly so a bad value can never persist or silently snap the speed elsewhere.
     func setRate(_ r: Float) {
-        let snapped = (r / rateStep).rounded() * rateStep
+        let safe = r.isFinite ? r : 1.0
+        let snapped = (safe / rateStep).rounded() * rateStep
         rate = min(maxRate, max(minRate, snapped))
         PlaybackPrefsStore.setRate(rate)
         if !virtual, isPlaying, !introActive { player?.rate = rate }
         updateNowPlaying()
     }
-    /// Transport pill: jump to the next preset above the current rate (wraps).
+    /// Transport pill: jump to the next preset above the current rate. Wraps to the slowest preset
+    /// when already AT the top preset. From a *custom* rate ABOVE the top preset (the fine picker
+    /// reaches `maxRate`, beyond the 2.0× top preset) it snaps DOWN to the top preset instead of
+    /// wrapping all the way to the slowest — the old `?? speeds.first!` made e.g. 2.5× jump to 0.5×.
     func cycleSpeed() {
-        setRate(speeds.first { $0 > rate + 0.001 } ?? speeds.first!)
+        if let next = speeds.first(where: { $0 > rate + 0.001 }) {
+            setRate(next)                       // a preset above us → step up
+        } else if let top = speeds.last, rate > top + 0.001 {
+            setRate(top)                        // above the top preset → drop to the top preset
+        } else {
+            setRate(speeds.first!)              // at the top preset → wrap to the slowest
+        }
     }
     /// Settings stepper: nudge by one fine step (custom speeds between presets).
     func nudgeRate(_ steps: Int) { setRate(rate + Float(steps) * rateStep) }
@@ -445,9 +491,18 @@ final class AudioController {
 
     var hasBookmarks: Bool { !bookmarks.isEmpty }
 
+    /// Seconds within which a bookmark counts as "at" the current position. Matches
+    /// `BookmarkStore`'s add/remove de-dupe tolerance AND is reused as the next/prev-bookmark
+    /// threshold so the "you're on this bookmark" band and the "there's a next/prev one" band can't
+    /// overlap — previously `isBookmarkedHere` (1.0s) and the ±0.6s jump threshold disagreed, so a
+    /// bookmark 0.6–1.0s away read as BOTH current and "next" (next-button enabled but jumping there
+    /// barely moved).
+    static let bookmarkHereTolerance: Double = 1.0
+
     /// Is there a bookmark at (about) the current position in the current chapter?
     var isBookmarkedHere: Bool {
-        bookmarks.contains { $0.chapter == chapterIndex && abs($0.time - currentTime) < 1.0 }
+        bookmarks.contains { $0.chapter == chapterIndex
+            && abs($0.time - currentTime) < Self.bookmarkHereTolerance }
     }
 
     /// Bookmark positions (0…1) within the CURRENT chapter — drives the scrubber ticks.
@@ -519,15 +574,17 @@ final class AudioController {
     func prevBookmark() { jumpBookmark(forward: false) }
 
     /// Is there a bookmark AFTER the current spot, in reading order (no wrap)? Grays the
-    /// next-bookmark button when you're at the last one — same as the next-chapter chevron.
+    /// next-bookmark button when you're at the last one — same as the next-chapter chevron. Uses the
+    /// same tolerance as `isBookmarkedHere` so a bookmark we're sitting ON isn't also offered as the
+    /// "next" one.
     var hasNextBookmark: Bool {
         bookmarks.contains { $0.chapter > chapterIndex
-            || ($0.chapter == chapterIndex && $0.time > currentTime + 0.6) }
+            || ($0.chapter == chapterIndex && $0.time > currentTime + Self.bookmarkHereTolerance) }
     }
     /// Is there a bookmark BEFORE the current spot (no wrap)? Grays the previous-bookmark button.
     var hasPrevBookmark: Bool {
         bookmarks.contains { $0.chapter < chapterIndex
-            || ($0.chapter == chapterIndex && $0.time < currentTime - 0.6) }
+            || ($0.chapter == chapterIndex && $0.time < currentTime - Self.bookmarkHereTolerance) }
     }
 
     /// Title of the chapter a bookmark lives in (for the bookmarks list); falls back to a
@@ -559,12 +616,13 @@ final class AudioController {
     private func jumpBookmark(forward: Bool) {
         guard !bookmarks.isEmpty else { return }
         let target: BookmarkStore.Bookmark?
+        let tol = Self.bookmarkHereTolerance   // same band as isBookmarkedHere (no overlap / re-pick)
         if forward {
             target = bookmarks.first { $0.chapter > chapterIndex
-                || ($0.chapter == chapterIndex && $0.time > currentTime + 0.6) } ?? bookmarks.first
+                || ($0.chapter == chapterIndex && $0.time > currentTime + tol) } ?? bookmarks.first
         } else {
             target = bookmarks.last { $0.chapter < chapterIndex
-                || ($0.chapter == chapterIndex && $0.time < currentTime - 0.6) } ?? bookmarks.last
+                || ($0.chapter == chapterIndex && $0.time < currentTime - tol) } ?? bookmarks.last
         }
         guard let b = target else { return }
         if b.chapter != chapterIndex { loadChapter(b.chapter, autoplay: isPlaying, startAt: b.time) }

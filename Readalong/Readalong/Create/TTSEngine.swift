@@ -285,6 +285,8 @@ final class LocalTTSClient: TTSEngine {
             throw LocalTTSError.httpStatus(http.statusCode, Self.serverMessage(from: data))
         } catch let e as LocalTTSError {
             throw e
+        } catch is CancellationError {
+            throw CancellationError()   // propagate cancellation (don't mask it as a retryable network error)
         } catch {
             throw LocalTTSError.network(error.localizedDescription)
         }

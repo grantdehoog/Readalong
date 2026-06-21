@@ -500,6 +500,16 @@ struct CreateBookSheet: View {
         cleanNote = nil
         cleanedFullText = nil
         removedFrontmatter = nil
+        // Re-derive Title/Author for THIS upload. A user can send a different file while still on the
+        // Source stage (the uploader stays live until `advanceToSetup`, where it's stopped — so this
+        // only ever runs there), and Title/Author aren't shown/editable until the Setup stage. So the
+        // current title/author can only be values auto-filled from a PREVIOUS file; clearing them and
+        // resetting the once-guard lets `prefillMetadata` fill from the new file instead of leaving the
+        // old file's title stuck (the `if title.isEmpty` guards in `prefillMetadata` would otherwise
+        // never overwrite). This makes "runs once per upload" actually true per upload.
+        didPrefillMetadata = false
+        title = ""
+        author = ""
         isParsing = true
         defer { isParsing = false }
 

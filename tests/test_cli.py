@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
 
-from readalong.cli import main
+import pytest
+
+from readalong.cli import main, slugify
 
 
 def test_sample_sync_matches_manifest(tmp_path: Path) -> None:
@@ -51,3 +53,48 @@ def test_render_sentence_sync_roundtrip(tmp_path: Path) -> None:
     for seg in sync["segments"]:
         assert Path(seg["audio"]).exists()
         assert seg["display_text"].strip()
+
+
+def test_sample_empty_voices_clear_error(tmp_path: Path, capsys) -> None:
+    # Regression: an all-whitespace --voices used to crash with a confusing
+    # "manifest.json not found" instead of a clear validation error.
+    rc = main([
+        "sample",
+        "--out", str(tmp_path / "s"),
+        "--tts-backend", "debug",
+        "--voices", "  ,  ",
+        "--text", "Hi there.",
+    ])
+    assert rc == 1
+    assert "voices" in capsys.readouterr().err.lower()
+
+
+def test_render_missing_input_exit_code(tmp_path: Path, capsys) -> None:
+    rc = main([
+        "render", str(tmp_path / "does-not-exist.txt"),
+        "--out", str(tmp_path / "out"),
+        "--tts-backend", "debug",
+    ])
+    assert rc == 1
+    assert "error:" in capsys.readouterr().err.lower()
+
+
+def test_render_part_index_out_of_range(tmp_path: Path, capsys) -> None:
+    book = tmp_path / "book.txt"
+    book.write_text("CHAPTER 1\n\nOnly one part here.\n", encoding="utf-8")
+    rc = main([
+        "prepare", str(book),
+        "--out", str(tmp_path / "p"),
+        "--part", "9",
+        "--llm", "none",
+    ])
+    assert rc == 1
+    assert "part" in capsys.readouterr().err.lower()
+
+
+def test_slugify_edge_cases() -> None:
+    assert slugify("Chapter 1: The Beginning") == "chapter-1-the-beginning"
+    assert slugify("!!!") == "part"          # no alnum -> fallback
+    assert slugify("") == "part"
+    assert slugify("---a---") == "a"          # leading/trailing separators stripped
+    assert len(slugify("x" * 200)) <= 80      # length-capped

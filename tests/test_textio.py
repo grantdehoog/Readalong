@@ -1,4 +1,4 @@
-from readalong.textio import sanitize_for_tts
+from readalong.textio import normalize_text, sanitize_for_tts
 
 
 def test_strips_markup_and_preamble_keeps_prose() -> None:
@@ -40,3 +40,44 @@ def test_never_returns_empty() -> None:
 def test_keep_tags_mode_preserves_markup() -> None:
     text = '<voice name="A">Hi.</voice>'
     assert "<voice" in sanitize_for_tts(text, keep_tags=True)
+
+
+def test_sanitize_empty_input_returns_empty() -> None:
+    assert sanitize_for_tts("") == ""
+
+
+def test_sanitize_strips_zero_width_chars() -> None:
+    out = sanitize_for_tts("He said​ hi.")
+    assert "​" not in out
+    assert "He said hi." in out
+
+
+def test_sanitize_collapses_space_before_punctuation() -> None:
+    assert sanitize_for_tts("Wait , what ?") == "Wait, what?"
+
+
+def test_sanitize_does_not_add_period_after_quote() -> None:
+    assert sanitize_for_tts('She said, "Run."') == 'She said, "Run."'
+
+
+# --- normalize_text ----------------------------------------------------------
+
+def test_normalize_text_newlines_and_whitespace() -> None:
+    assert normalize_text("a\r\nb\r\nc") == "a\nb\nc"
+    assert normalize_text("a\n\n\n\n\nb") == "a\n\nb"
+    assert normalize_text("a    b") == "a b"
+    assert normalize_text("a\t\t\tb") == "a b"
+
+
+def test_normalize_text_dehyphenates_linebreak() -> None:
+    assert normalize_text("exam-\nple") == "example"
+    # a real hyphenated compound across a line is also joined (conservative: letters only)
+    assert normalize_text("Mans-\nfield Park") == "Mansfield Park"
+
+
+def test_normalize_text_strips_trailing_space_before_newline() -> None:
+    assert normalize_text("line one   \nline two") == "line one\nline two"
+
+
+def test_normalize_text_strips_outer_whitespace() -> None:
+    assert normalize_text("\n\n  hello world  \n\n") == "hello world"

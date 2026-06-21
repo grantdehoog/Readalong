@@ -217,6 +217,183 @@ def test_canonicalize_wav_fixes_bogus_header() -> None:
         assert w.getsampwidth() == 2 and w.getnchannels() == 1
 
 
+def _good_wav(n: int = 1200, sr: int = 24000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(struct.pack("<%dh" % n, *range(n)))
+    return buf.getvalue()
+
+
+def test_canonicalize_wav_is_lossless_on_well_formed_input() -> None:
+    # A WAV that already has an honest header must round-trip sample-for-sample.
+    fixed = _canonicalize_wav(_good_wav(1200))
+    with wave.open(io.BytesIO(fixed), "rb") as w:
+        assert w.getnframes() == 1200
+        assert w.getframerate() == 24000
+        samples = struct.unpack("<%dh" % 1200, w.readframes(1200))
+    assert samples[:5] == (0, 1, 2, 3, 4)
+
+
+def test_canonicalize_wav_raises_clean_error_on_non_audio_bytes() -> None:
+    # Regression: a presigned download that returns an HTML/XML error page (or a truncated
+    # body) must raise a clean, actionable RuntimeError — never let a raw libsndfile
+    # "Format not recognised" escape, and never pass the broken bytes downstream where the
+    # header math would mislead audio.py into a ~12-hour duration.
+    with pytest.raises(RuntimeError, match="could not be decoded as WAV"):
+        _canonicalize_wav(b"<?xml version='1.0'?><Error>AccessDenied</Error>")
+
+
+def test_synthesize_url_path_downloads_and_canonicalizes() -> None:
+    """The happy path: a 200 with output.audio.url triggers a second GET whose bytes are
+    canonicalized. Fully network-free via a fake session that serves both the POST and GET."""
+    good = _good_wav(2400)
+
+    class _PostResp:
+        status_code = 200
+
+        def json(self):
+            return {"output": {"audio": {"url": "https://oss.example/x.wav"}}}
+
+    class _GetResp:
+        status_code = 200
+        content = good
+
+    class _Session:
+        def post(self, *a, **k):
+            return _PostResp()
+
+        def get(self, url, *a, **k):
+            assert url == "https://oss.example/x.wav"
+            return _GetResp()
+
+    client = _client()
+    client._session = _Session()
+    out = client.synthesize("Hello.", voice="narrator")
+    with wave.open(io.BytesIO(out), "rb") as w:
+        assert w.getnframes() == 2400
+        assert w.getframerate() == 24000
+
+
+def test_synthesize_inline_pcm_fallback_wraps_to_wav() -> None:
+    """When no URL is present but inline base64 PCM is, it is wrapped into a 24kHz mono WAV."""
+    import base64
+
+    pcm = struct.pack("<%dh" % 2400, *([0] * 2400))
+    b64 = base64.b64encode(pcm).decode()
+
+    class _PostResp:
+        status_code = 200
+
+        def json(self):
+            return {"output": {"audio": {"data": b64}}}
+
+    class _Session:
+        def post(self, *a, **k):
+            return _PostResp()
+
+    client = _client()
+    client._session = _Session()
+    out = client.synthesize("Hi.", voice="narrator")
+    with wave.open(io.BytesIO(out), "rb") as w:
+        assert w.getnframes() == 2400
+        assert w.getframerate() == 24000
+        assert w.getnchannels() == 1 and w.getsampwidth() == 2
+
+
+def test_synthesize_no_audio_raises_descriptive_error() -> None:
+    class _PostResp:
+        status_code = 200
+
+        def json(self):
+            return {"output": {"text": "oops"}}
+
+    class _Session:
+        def post(self, *a, **k):
+            return _PostResp()
+
+    client = _client()
+    client._session = _Session()
+    with pytest.raises(RuntimeError, match="no audio url or data"):
+        client.synthesize("Hi.")
+
+
+def test_post_with_retry_does_not_sleep_after_final_attempt(monkeypatch) -> None:
+    """Regression: on a persistent connection error the client must not sleep after the
+    LAST attempt (that sleep was pure dead time before the inevitable failure). With
+    max_retries=3 only the first two attempts sleep."""
+    import requests
+
+    sleeps: list[float] = []
+
+    class _DownSession:
+        def post(self, *a, **k):
+            raise requests.exceptions.ConnectionError("down")
+
+    client = _client()
+    client.max_retries = 3
+    client.backoff_seconds = 0.01
+    client._session = _DownSession()
+    monkeypatch.setattr("readalong.cloud_tts.time.sleep", lambda s: sleeps.append(s))
+
+    with pytest.raises(RuntimeError, match="after 3 attempts"):
+        client._post_with_retry("https://x", {})
+    assert len(sleeps) == 2  # one fewer than max_retries (no trailing wasted sleep)
+
+
+def test_post_with_retry_recovers_after_transient_500(monkeypatch) -> None:
+    """A 500 then a 200 should succeed (the 500 is retried)."""
+    monkeypatch.setattr("readalong.cloud_tts.time.sleep", lambda *_: None)
+
+    class _Resp:
+        def __init__(self, status, body=None):
+            self.status_code = status
+            self.text = "boom"
+            self.headers = {}
+            self._body = body or {}
+
+        def json(self):
+            return self._body
+
+    seq = [_Resp(500), _Resp(200, {"ok": True})]
+
+    class _FlakySession:
+        def post(self, *a, **k):
+            return seq.pop(0)
+
+    client = _client()
+    client.max_retries = 3
+    client._session = _FlakySession()
+    assert client._post_with_retry("https://x", {}) == {"ok": True}
+
+
+def test_post_with_retry_does_not_retry_4xx(monkeypatch) -> None:
+    """A 400 (bad request / auth) is not retried and surfaces the server message
+    without leaking the bearer token."""
+    monkeypatch.setattr("readalong.cloud_tts.time.sleep", lambda *_: None)
+    calls = {"n": 0}
+
+    class _Resp:
+        status_code = 400
+        text = "invalid voice 'zzz'"
+        headers: dict = {}
+
+    class _Session:
+        def post(self, *a, **k):
+            calls["n"] += 1
+            return _Resp()
+
+    client = _client()
+    client.max_retries = 3
+    client._session = _Session()
+    with pytest.raises(RuntimeError, match="invalid voice") as exc:
+        client._post_with_retry("https://x", {})
+    assert calls["n"] == 1                       # not retried
+    assert "Bearer" not in str(exc.value)        # key never leaks into the error
+
+
 # --- voice enrollment payload ------------------------------------------------------
 
 

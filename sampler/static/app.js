@@ -357,9 +357,27 @@ function initRecord() {
   $("reRecordBtn").addEventListener("click", () => { resetRecording(); beginRecording(); });
 }
 
+// Idempotently release everything a recording session can hold open: the
+// elapsed timer, the captured object URL, and any still-live mic stream /
+// AudioContext graph. Safe to call when nothing is active.
+function teardownRecording() {
+  if (rec.timer) { clearInterval(rec.timer); rec.timer = null; }
+  if (rec.url) { URL.revokeObjectURL(rec.url); rec.url = null; }
+  if (rec.proc) { try { rec.proc.disconnect(); } catch {} }
+  if (rec.src) { try { rec.src.disconnect(); } catch {} }
+  if (rec.stream) rec.stream.getTracks().forEach((t) => t.stop());
+  if (rec.ctx && rec.ctx.state !== "closed") { try { rec.ctx.close(); } catch {} }
+  rec.ctx = rec.proc = rec.src = rec.stream = null;
+}
+
 async function beginRecording() {
   const status = $("recordStatus");
   status.style.color = "";
+  // Tear down anything still live from a prior take before starting fresh.
+  // The "● Record again" button re-runs beginRecording directly (it doesn't go
+  // through resetRecording), so without this the previous object URL, mic
+  // stream, AudioContext and timer would all leak on a second recording.
+  teardownRecording();
   try {
     rec.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (err) {
@@ -426,8 +444,7 @@ function endRecording() {
 }
 
 function resetRecording() {
-  if (rec.timer) { clearInterval(rec.timer); rec.timer = null; }
-  if (rec.url) { URL.revokeObjectURL(rec.url); rec.url = null; }
+  teardownRecording();   // clears timer + object URL, and any live mic/graph
   rec.wav = null;
   rec.chunks = null;
   $("recordAudio").removeAttribute("src");
@@ -551,4 +568,12 @@ function esc(s) {
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
-init();
+// Surface any unexpected init failure instead of letting it become a silent
+// unhandled promise rejection (e.g. a later setup step throwing).
+init().catch((e) => {
+  const note = $("designNote");
+  if (note) {
+    note.textContent = "⚠ Voice Lab failed to start: " + (e && e.message ? e.message : e);
+    note.style.color = "var(--danger)";
+  }
+});
