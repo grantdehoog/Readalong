@@ -22,7 +22,7 @@ The two base URLs matter because DashScope has two API surfaces:
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Repo-root-relative default location of the gitignored credentials file. Resolved from
@@ -41,7 +41,11 @@ _WORKSPACE_ID = "DASHSCOPE_WORKSPACE_ID"
 class CloudConfig:
     """Resolved DashScope credentials + endpoints. Immutable so it can be shared freely."""
 
-    api_key: str
+    # ``repr=False`` keeps the secret out of the auto-generated repr, so an incidental
+    # ``print(cfg)`` / f-string / log / traceback that includes this object never leaks the
+    # user's BYO key (honoring this module's "nothing here ever prints the key" contract).
+    # The attribute itself stays fully accessible for :meth:`auth_headers`.
+    api_key: str = field(repr=False)
     host: str
     openai_base: str
     dashscope_base: str

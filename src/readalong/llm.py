@@ -293,7 +293,9 @@ def _parse_openai_response(response) -> str:
     try:
         message = data["choices"][0]["message"]
         content = message.get("content")
-    except (KeyError, IndexError, TypeError) as exc:
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        # AttributeError guards the case where "message" is present but not a dict (e.g. a
+        # bare string), so .get() doesn't leak a raw "'str' object has no attribute 'get'".
         raise RuntimeError(f"Unexpected LLM response: {json.dumps(data)[:500]}") from exc
     if not content:
         # Reasoning models return content=null while "thinking"; surface an actionable error
@@ -357,7 +359,9 @@ def _parse_ollama_response(response) -> str:
     data = response.json()
     try:
         content = data["message"].get("content") or ""
-    except (KeyError, TypeError) as exc:
+    except (KeyError, TypeError, AttributeError) as exc:
+        # AttributeError guards a non-dict "message" (e.g. a bare string), so .get() yields a
+        # clean error rather than a raw "'str' object has no attribute 'get'".
         raise RuntimeError(f"Unexpected Ollama response: {json.dumps(data)[:500]}") from exc
     content = _strip_think(content)
     if not content:

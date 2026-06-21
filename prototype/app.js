@@ -154,8 +154,17 @@ function setupImport() {
     const coverFile = els.coverInput.files[0];
     if (!audioFile || !syncFile) return;
 
-    const sync = JSON.parse(await syncFile.text());
-    validateSync(sync);
+    // Parse + validate the sync file before we mint any object URLs, so a bad
+    // upload surfaces a clear error instead of an unhandled promise rejection
+    // (which silently does nothing and leaks the audio/cover blob URLs).
+    let sync;
+    try {
+      sync = JSON.parse(await syncFile.text());
+      validateSync(sync);
+    } catch (err) {
+      window.alert("Couldn't import: " + (err && err.message ? err.message : "invalid sync.json"));
+      return;
+    }
 
     const book = {
       id: crypto.randomUUID(),
@@ -170,7 +179,11 @@ function setupImport() {
     markRecentlyRead(book.id);
     renderLibrary();
     renderRecent();
-    await loadBook(book);
+    try {
+      await loadBook(book);
+    } catch (err) {
+      window.alert("Imported, but couldn't open it: " + (err && err.message ? err.message : err));
+    }
     showView("reader");
     els.importForm.reset();
   });
@@ -181,11 +194,21 @@ async function loadBook(book) {
     showView("import");
     return;
   }
+  // Load + validate the sync data BEFORE mutating any state, so a failed fetch
+  // or a malformed sync.json leaves the currently-open book untouched instead
+  // of half-swapping the reader and throwing an unhandled rejection.
+  let sync;
+  try {
+    sync = book.sync || await fetchJson(book.syncUrl);
+    validateSync(sync);
+  } catch (err) {
+    window.alert("Couldn't open this book: " + (err && err.message ? err.message : err));
+    return;
+  }
+
   state.activeBook = book;
   markRecentlyRead(book.id);
   state.activeIndex = -1;
-  const sync = book.sync || await fetchJson(book.syncUrl);
-  validateSync(sync);
   state.sync = normalizeSync(sync);
 
   els.audio.pause();
@@ -267,7 +290,7 @@ function renderLibrary() {
     card.className = "book-card";
     card.type = "button";
     card.innerHTML = `
-      <img alt="" src="${book.coverUrl}">
+      <img alt="" src="${escapeHtml(book.coverUrl)}">
       <div class="book-card-content">
         <div class="book-card-title">${escapeHtml(book.title)}</div>
         <div class="book-card-meta">${escapeHtml(book.author)}</div>
@@ -304,7 +327,7 @@ function renderRecent() {
     item.type = "button";
     item.className = `recent-item ${state.activeBook?.id === book.id ? "active" : ""}`;
     item.innerHTML = `
-      <img alt="" src="${book.coverUrl}">
+      <img alt="" src="${escapeHtml(book.coverUrl)}">
       <div>
         <div class="recent-title">${escapeHtml(book.title)}</div>
         <div class="recent-meta">${escapeHtml(book.author)}</div>

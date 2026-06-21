@@ -118,7 +118,10 @@ enum BookOrderStore {
     /// title order (stable, predictable for freshly-imported books).
     static func apply(to books: [Book]) -> [Book] {
         let stored = order()
-        let rank = Dictionary(uniqueKeysWithValues: stored.enumerated().map { ($1, $0) })
+        // Rank by FIRST occurrence, tolerating accidental duplicate ids in the stored order.
+        // `Dictionary(uniqueKeysWithValues:)` traps on a duplicate key, so a corrupted/duplicated
+        // order blob would crash the whole library; `uniquingKeysWith` keeps the earliest rank instead.
+        let rank = Dictionary(stored.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
         let byTitle = books.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         // Placed books first (in stored order), then the rest by title — both already sorted, so a
         // stable partition keeps each group's order.

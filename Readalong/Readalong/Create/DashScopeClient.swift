@@ -266,6 +266,8 @@ final class DashScopeClient {
                 throw DashScopeError.httpStatus(http.statusCode, message)
             } catch let e as DashScopeError {
                 throw e   // decode / explicit errors aren't retried
+            } catch is CancellationError {
+                throw CancellationError()   // a cancelled request/sleep must NOT be retried
             } catch {
                 lastError = .network(error.localizedDescription)
                 if attempt < Self.maxRetries - 1 {
@@ -301,6 +303,8 @@ final class DashScopeClient {
                 throw DashScopeError.httpStatus(http.statusCode, "audio download")
             } catch let e as DashScopeError {
                 throw e
+            } catch is CancellationError {
+                throw CancellationError()   // a cancelled request/sleep must NOT be retried
             } catch {
                 lastError = .network(error.localizedDescription)
                 if attempt < Self.maxRetries - 1 {
@@ -367,7 +371,10 @@ final class DashScopeClient {
         if b64.hasPrefix("data:"), let comma = b64.firstIndex(of: ",") {
             b64 = String(b64[b64.index(after: comma)...])
         }
-        return Data(base64Encoded: b64)
+        // `.ignoreUnknownCharacters` so embedded newlines/whitespace (common when a server wraps the
+        // base64, or includes it in a data URI) don't make the strict decoder return nil → "no audio".
+        // Python's `base64.b64decode` tolerates this; match it so a valid inline payload isn't dropped.
+        return Data(base64Encoded: b64, options: .ignoreUnknownCharacters)
     }
 
     /// Wrap raw little-endian 16-bit mono PCM in a minimal canonical WAV container. Used only for

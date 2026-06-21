@@ -145,7 +145,19 @@ enum ImportedBooks {
         }
 
         // download referenced files; rewrite refs to local names
-        if let cover = pkg.cover { pkg.cover = try await fetch(cover, "cover" + ext(cover, "jpg")) }
+        if let cover = pkg.cover {
+            let localCover = try await fetch(cover, "cover" + ext(cover, "jpg"))
+            // Cap the cover the same way the Wi-Fi import does (small portrait artwork, not a huge
+            // photo). Enforced here too so a remote manifest can't write an unbounded image to disk.
+            let coverURL = folder.appendingPathComponent(localCover)
+            let coverSize = (try? coverURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if coverSize > UploadServer.maxCoverBytes {
+                try? FileManager.default.removeItem(at: folder)
+                let mb = Double(coverSize) / 1_048_576
+                throw ImportError.invalid(String(format: "the cover image is %.1f MB — covers must be 5 MB or smaller.", mb))
+            }
+            pkg.cover = localCover
+        }
         if pkg.isV2, let audio = pkg.audio {
             pkg.audio = try await fetch(audio, "audio" + ext(audio, "wav"))   // v2: one combined audio, inline timing
         } else {

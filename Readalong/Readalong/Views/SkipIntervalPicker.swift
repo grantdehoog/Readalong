@@ -77,8 +77,9 @@ private struct IntervalRowStyle: ButtonStyle {
         let pressed: Bool
         var body: some View {
             HStack(spacing: 16) {
-                // Mirror the transport glyphs (gobackward.N / goforward.N) for the offered values.
-                Image(systemName: "\(forward ? "goforward" : "gobackward").\(Int(seconds))")
+                // Mirror the transport glyphs (gobackward.N / goforward.N) for the offered values,
+                // falling back to the base symbol for any value without a numbered SF Symbol.
+                Image(systemName: skipGlyph(forward ? "goforward" : "gobackward", seconds))
                     .font(.system(size: 26, weight: .semibold))
                     .foregroundStyle(selected ? AnyShapeStyle(Brand.accent) : AnyShapeStyle(.secondary))
                 Text("\(Int(seconds))s")

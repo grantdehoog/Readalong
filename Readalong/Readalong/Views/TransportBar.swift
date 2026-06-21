@@ -6,6 +6,17 @@ enum ReaderControl: Hashable {
     case text, expand, bookmark, bookmarkList, prevMark, nextMark, back, play, forward, sleep, speed, prevChapter, chapter, nextChapter
 }
 
+/// SF Symbols only ship numbered skip glyphs (`gobackward.N` / `goforward.N`) for a fixed set of
+/// values. A stored interval outside that set (e.g. a legacy 20s, or a future preset change) would
+/// resolve to a NON-EXISTENT symbol and render as a BLANK button. Use the numbered glyph only for
+/// the supported values and fall back to the un-numbered base symbol otherwise, so the control is
+/// never empty. `base` is "gobackward" or "goforward".
+private let skipGlyphSeconds: Set<Int> = [5, 10, 15, 30, 45, 60, 75, 90]
+func skipGlyph(_ base: String, _ seconds: Double) -> String {
+    let n = Int(seconds)
+    return skipGlyphSeconds.contains(n) ? "\(base).\(n)" : base
+}
+
 struct TransportBar: View {
     @Environment(AudioController.self) private var c
     @FocusState.Binding var focus: ReaderControl?
@@ -79,14 +90,14 @@ struct TransportBar: View {
                 // never satisfies the long press so it falls through to the button's skip action,
                 // while a held click fires the chooser. (Plain `.onLongPressGesture` can swallow the
                 // short Select on a focusable Button.)
-                CircleButton(system: "gobackward.\(Int(c.skipBack))") { c.seekBackward() }
+                CircleButton(system: skipGlyph("gobackward", c.skipBack)) { c.seekBackward() }
                     .focused($focus, equals: .back)
                     .highPriorityGesture(LongPressGesture(minimumDuration: 0.4)
                         .onEnded { _ in showSkipBackPicker = true })
                 CircleButton(system: c.isPlaying ? "pause.fill" : "play.fill", size: 78, prominent: true) {
                     c.toggle()
                 }.focused($focus, equals: .play)
-                CircleButton(system: "goforward.\(Int(c.skipForward))") { c.seekForward() }
+                CircleButton(system: skipGlyph("goforward", c.skipForward)) { c.seekForward() }
                     .focused($focus, equals: .forward)
                     .highPriorityGesture(LongPressGesture(minimumDuration: 0.4)
                         .onEnded { _ in showSkipForwardPicker = true })

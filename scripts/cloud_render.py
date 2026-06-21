@@ -161,8 +161,8 @@ def main() -> int:
     # Resolve a clone name → its real voice id + VC model, if the voice is an enrolled clone.
     clones = load_voice_map(args.voices_file)
     base_voice = args.voice
-    if args.voice in clones:
-        entry = clones[args.voice]
+    entry = clones.get(args.voice)
+    if entry and entry.get("voice_id"):
         base_voice = entry["voice_id"]
         tts = CloudTtsClient(config=cfg, model=entry.get("model", args.tts_model))
         print(f"using cloned voice {args.voice!r} -> {base_voice} (model {tts.model})")

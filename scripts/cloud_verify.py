@@ -71,8 +71,13 @@ def verify_llm(cfg, model: str) -> None:
     if resp.status_code != 200:
         print(f"  FAILED (HTTP {resp.status_code}): {resp.text[:200]}")
         return
-    data = resp.json()
-    content = data["choices"][0]["message"].get("content")
+    # A 200 with an unexpected body shape must report cleanly, not raise a traceback.
+    try:
+        data = resp.json()
+        content = data["choices"][0]["message"].get("content")
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        print(f"  FAILED: unexpected response shape ({exc}): {resp.text[:200]}")
+        return
     usage = data.get("usage", {})
     print(f"  OK in {dt:.1f}s  content={content!r}  usage={usage}")
 

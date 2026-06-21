@@ -103,7 +103,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         return 0
     print(f"cloned voices in {args.voices_file}:")
     for name, entry in sorted(voices.items()):
-        print(f"  {name:16} {entry['voice_id']}  (model {entry.get('model','?')})")
+        # A hand-edited registry entry may be missing voice_id; show '?' rather than crash.
+        print(f"  {name:16} {entry.get('voice_id', '?')}  (model {entry.get('model','?')})")
     return 0
 
 

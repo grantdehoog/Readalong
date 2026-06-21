@@ -172,6 +172,12 @@ private struct HoldStyle: ButtonStyle {
 
         /// The hold completed: fire the action, then reset for a possible next hold.
         private func fireCompleted() {
+            // Guard the cancel-vs-fire race: `DispatchWorkItem.cancel()` is a no-op once the item has
+            // begun executing, so a release that lands microseconds before this fires would leave the
+            // item to run anyway and spend after the user let go. `endHold` clears `holding` (and the
+            // focus-loss path does too), so if we're no longer holding, a release/cancel beat us here —
+            // honor it and do NOT fire `action` (the documented "release early cancels" contract).
+            guard holding else { return }
             completion = nil
             holding = false
             action()

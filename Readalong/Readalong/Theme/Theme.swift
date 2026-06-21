@@ -212,7 +212,12 @@ struct BackgroundBlooms: View {
 // MARK: - Utilities
 
 func formatTime(_ seconds: Double) -> String {
-    let total = Int(max(0, seconds.isFinite ? seconds : 0))
+    // Clamp to a finite, in-range value BEFORE the Int conversion: a non-finite input is treated
+    // as 0, and an absurdly large value (e.g. a corrupt sync/manifest `duration`/`end` that flows
+    // into a chapter/bookmark row) is capped — `Int(_:)` traps when the Double is outside Int's
+    // range, so the ceiling keeps a bad package from crashing the chapter list / bookmark sheet.
+    let safe = max(0, seconds.isFinite ? seconds : 0)
+    let total = Int(min(safe, Double(Int32.max)))   // Int32.max secs ≈ 68 years — beyond any real book
     let h = total / 3600, m = (total % 3600) / 60, s = total % 60
     return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
 }

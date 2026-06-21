@@ -156,3 +156,33 @@ def test_markup_pct_argument_threads_through_estimate_book() -> None:
     assert _close(base["total_with_markup"], base["subtotal"])
     marked = estimate_book("hello world " * 100, markup_pct=0.20)
     assert _close(marked["total_with_markup"], marked["subtotal"] * 1.20)
+
+
+# --- return types + edge robustness ------------------------------------------------
+
+
+def test_cost_helpers_always_return_float() -> None:
+    # Even the zero case must be a float (callers format with money precision / sum floats).
+    assert isinstance(estimate_tts_cost(0), float)
+    assert isinstance(estimate_tts_cost(1000), float)
+    assert isinstance(estimate_llm_cost(0, 0), float)
+    assert isinstance(with_markup(0.0), float)
+
+
+def test_estimate_book_subtotal_excludes_markup_total_includes_once() -> None:
+    # The subtotal is the bare provider cost (no markup); total adds the markup exactly once.
+    est = estimate_book("z" * 10_000)
+    assert _close(est["subtotal"], est["est_tts"] + est["est_llm"])
+    assert _close(est["total_with_markup"], (est["est_tts"] + est["est_llm"]) * (1 + MARKUP_PCT))
+    assert est["total_with_markup"] > est["subtotal"]
+
+
+def test_estimate_tokens_from_chars_floors_not_rounds() -> None:
+    # 3999 chars / 4 = 999.75 -> floor to 999 (never over-estimate the token footprint).
+    assert estimate_tokens_from_chars(3_999) == 999
+    assert estimate_tokens_from_chars(3) == 0  # below one token's worth
+
+
+def test_with_markup_is_idempotent_relationship() -> None:
+    # Applying 20% to a known cost matches the documented worked figure exactly.
+    assert _close(with_markup(3.90), 4.68)

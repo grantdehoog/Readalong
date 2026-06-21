@@ -44,6 +44,18 @@ def chapter_title_from_dir(d: Path) -> str:
     return f"Chapter {int(m.group(1))}" if m else d.name
 
 
+def _chapter_sort_key(d: Path) -> tuple[int, int, str]:
+    """Order chapter dirs numerically, not lexicographically.
+
+    Plain ``sorted()`` on names puts ``ch10`` before ``ch2`` (string order), which would
+    shuffle the combined audiobook into the wrong chapter order whenever folders aren't
+    zero-padded. Sort by the embedded number first (named like ``chapter_title_from_dir``),
+    keeping numberless dirs after numbered ones, then by name for stable ties.
+    """
+    m = re.search(r"(\d+)", d.name)
+    return (0, int(m.group(1)), d.name) if m else (1, 0, d.name)
+
+
 def assemble_package(
     chapters: list[tuple[Path, str]],
     out_dir: Path,
@@ -72,7 +84,7 @@ def assemble_package(
     # 2) inline timeline, one chapter at a time, with a running offset into the audio
     out_chapters = []
     offset = 0.0
-    for chapter_dir, ch_title in chapters:
+    for (chapter_dir, ch_title), wav in zip(chapters, wavs):
         sync = json.loads((chapter_dir / "sync.json").read_text())
         segments = [
             {"start": round(float(s["start"]), 3),
@@ -80,7 +92,10 @@ def assemble_package(
              "text": (s.get("display_text") or s.get("text") or "").strip()}
             for s in sync.get("segments", [])
         ]
-        dur = float(sync.get("duration") or (segments[-1]["end"] if segments else 0.0))
+        # The offset/duration must track the *actual* combined audio (built from these WAVs),
+        # not sync.json's reported duration — the latter is a sum of per-segment values each
+        # rounded to 3 places, so it drifts from the real waveform and de-syncs later chapters.
+        dur = wav_duration(wav)
         out_chapters.append({
             "title": ch_title,
             "start": round(offset, 3),
@@ -107,6 +122,7 @@ def assemble_package(
 def discover_chapter_dirs(root: Path) -> list[tuple[Path, str]]:
     """Find rendered chapter folders under `root` (chNN with book.wav + sync.json),
     sorted, returning (dir, derived title)."""
-    dirs = sorted(d for d in root.glob("ch*")
-                  if d.is_dir() and (d / "book.wav").exists() and (d / "sync.json").exists())
+    dirs = sorted((d for d in root.glob("ch*")
+                   if d.is_dir() and (d / "book.wav").exists() and (d / "sync.json").exists()),
+                  key=_chapter_sort_key)
     return [(d, chapter_title_from_dir(d)) for d in dirs]

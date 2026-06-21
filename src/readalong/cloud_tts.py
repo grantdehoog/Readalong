@@ -162,7 +162,8 @@ class CloudTtsClient:
                 resp = session.post(url, json=payload, headers=headers, timeout=self.timeout)
             except requests.exceptions.RequestException as exc:
                 last_err = exc
-                self._sleep(attempt)
+                if attempt < self.max_retries - 1:  # don't sleep after the final attempt
+                    self._sleep(attempt)
                 continue
             if resp.status_code == 200:
                 try:
@@ -191,7 +192,8 @@ class CloudTtsClient:
                 resp = session.get(url, timeout=self.timeout)
             except requests.exceptions.RequestException as exc:
                 last_err = exc
-                self._sleep(attempt)
+                if attempt < self.max_retries - 1:  # don't sleep after the final attempt
+                    self._sleep(attempt)
                 continue
             if resp.status_code == 200:
                 return resp.content
@@ -276,7 +278,18 @@ def _canonicalize_wav(raw: bytes) -> bytes:
     except ImportError:  # pragma: no cover - soundfile is a declared dependency
         return raw
 
-    data, sample_rate = sf.read(_io.BytesIO(raw), dtype="int16")
+    try:
+        data, sample_rate = sf.read(_io.BytesIO(raw), dtype="int16")
+    except Exception as exc:
+        # The presigned download didn't return decodable WAV/audio bytes — most often an
+        # HTML/XML error page or a truncated body from the OSS host. Surface a clean,
+        # actionable error instead of letting a raw libsndfile "Format not recognised"
+        # escape (and never return the broken bytes downstream, where the header math would
+        # mislead audio.py into ~12-hour durations).
+        raise RuntimeError(
+            f"DashScope returned audio that could not be decoded as WAV "
+            f"({len(raw)} bytes; first bytes: {raw[:16]!r}): {exc}"
+        ) from exc
     out = _io.BytesIO()
     sf.write(out, data, sample_rate, subtype="PCM_16", format="WAV")
     return out.getvalue()
@@ -395,7 +408,8 @@ def _post_json(url: str, payload: dict, config: CloudConfig, timeout: float,
             resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
         except requests.exceptions.RequestException as exc:
             last_err = exc
-            time.sleep(backoff * (2 ** attempt))
+            if attempt < max_retries - 1:  # don't sleep after the final attempt
+                time.sleep(backoff * (2 ** attempt))
             continue
         if resp.status_code == 200:
             try:
